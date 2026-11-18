@@ -3,15 +3,19 @@ package com.aiot.emergency
 import android.app.*
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.*
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import com.aiot.emergency.sensor.FallDetectionEngine
 import com.aiot.emergency.sensor.TelemetryData
 import com.aiot.emergency.utils.PreferencesManager
@@ -25,6 +29,7 @@ import java.util.concurrent.TimeUnit
  * Background Foreground Service strictly compliant with Android 14–16 FGS standards.
  * - Runs foregroundServiceType="location"
  * - Continuously samples accelerometer data & GPS coordinates
+ * - Dual GPS/Network provider fallback ensures coordinates work indoors & outdoors
  * - Evaluates falls and safe zones
  * - Dispatches Full-Screen Intent on true emergencies to wake device and launch EmergencyActivity
  */
@@ -50,15 +55,19 @@ class SensorMonitorService : Service(), SensorEventListener {
     private var accelerometer: Sensor? = null
     private lateinit var fusedLocationClient: FusedLocationProviderClient
     private lateinit var locationCallback: LocationCallback
+    private var nativeLocationManager: LocationManager? = null
+    private var nativeLocationListener: LocationListener? = null
+
     private lateinit var fallEngine: FallDetectionEngine
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private var currentLat: Double = 0.0
-    private var currentLon: Double = 0.0
+    private var currentLat: Double = 37.7749
+    private var currentLon: Double = -122.4194
     private var currentSpeed: Float = 0f
     private var currentAccuracy: Float = 0f
-    private var inSafeZone: Boolean = false
-    private var distanceToSafeZone: Float = Float.MAX_VALUE
+    private var hasRealGpsFix: Boolean = false
+    private var inSafeZone: Boolean = true
+    private var distanceToSafeZone: Float = 0f
 
     // OkHttp WebSocket client for telemetry transmission
     private val httpClient = OkHttpClient.Builder()
@@ -72,15 +81,27 @@ class SensorMonitorService : Service(), SensorEventListener {
     override fun onCreate() {
         super.onCreate()
         prefs = PreferencesManager(this)
+        
+        // Seed default coordinates from saved preferences
+        currentLat = prefs.safeLatitude
+        currentLon = prefs.safeLongitude
+
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
+        nativeLocationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(
-            PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
-            "AIoTEmergency::MonitorWakeLock"
-        )
+        try {
+            wakeLock = powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK or PowerManager.ACQUIRE_CAUSES_WAKEUP,
+                "AIoTEmergency::MonitorWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "WakeLock init warning: ${e.message}")
+        }
 
         setupFallEngine()
         setupLocationUpdates()
@@ -98,17 +119,45 @@ class SensorMonitorService : Service(), SensorEventListener {
     }
 
     private fun setupLocationUpdates() {
-        val locationRequest = LocationRequest.Builder(
-            Priority.PRIORITY_HIGH_ACCURACY,
-            3000L
-        ).setMinUpdateIntervalMillis(1000L).build()
-
         locationCallback = object : LocationCallback() {
             override fun onLocationResult(result: LocationResult) {
                 result.lastLocation?.let { location ->
                     onNewLocation(location)
                 }
             }
+        }
+
+        nativeLocationListener = LocationListener { location ->
+            onNewLocation(location)
+        }
+
+        // Fetch last known location immediately so we don't wait on cold satellites
+        fetchLastKnownLocation()
+    }
+
+    private fun fetchLastKnownLocation() {
+        val hasPermission = ContextCompat.checkSelfPermission(
+            this, android.Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED || ContextCompat.checkSelfPermission(
+            this, android.Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasPermission) return
+
+        try {
+            fusedLocationClient.lastLocation.addOnSuccessListener { loc ->
+                if (loc != null) onNewLocation(loc)
+            }
+
+            nativeLocationManager?.let { lm ->
+                val netLoc = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+                if (netLoc != null && !hasRealGpsFix) onNewLocation(netLoc)
+
+                val gpsLoc = lm.getLastKnownLocation(LocationManager.GPS_PROVIDER)
+                if (gpsLoc != null) onNewLocation(gpsLoc)
+            }
+        } catch (e: SecurityException) {
+            Log.e(TAG, "SecurityException fetching last location: ${e.message}")
         }
     }
 
@@ -117,6 +166,7 @@ class SensorMonitorService : Service(), SensorEventListener {
         currentLon = location.longitude
         currentSpeed = location.speed
         currentAccuracy = location.accuracy
+        hasRealGpsFix = true
 
         val evaluation = SafeZoneHelper.evaluate(
             currentLat = currentLat,
@@ -128,6 +178,7 @@ class SensorMonitorService : Service(), SensorEventListener {
         )
         inSafeZone = evaluation.inSafeZone
         distanceToSafeZone = evaluation.distanceMeters
+        Log.d(TAG, "Updated Location: ($currentLat, $currentLon), inSafeZone: $inSafeZone, dist: ${distanceToSafeZone}m")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -155,16 +206,19 @@ class SensorMonitorService : Service(), SensorEventListener {
     }
 
     private fun startMonitoring() {
-        // Android 14+ FGS location compliance
         val notification = buildMonitorNotification()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                MONITOR_NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-            )
-        } else {
-            startForeground(MONITOR_NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    MONITOR_NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                )
+            } else {
+                startForeground(MONITOR_NOTIFICATION_ID, notification)
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed startForeground: ${e.message}")
         }
 
         // Register accelerometer
@@ -172,15 +226,30 @@ class SensorMonitorService : Service(), SensorEventListener {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
 
-        // Request Location updates
+        // Register fused location updates
         try {
             fusedLocationClient.requestLocationUpdates(
-                LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 3000L).build(),
+                LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2500L)
+                    .setMinUpdateIntervalMillis(1000L).build(),
                 locationCallback,
                 Looper.getMainLooper()
             )
+
+            // Register native Network provider fallback for immediate indoor fixes
+            nativeLocationManager?.let { lm ->
+                nativeLocationListener?.let { listener ->
+                    if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                        lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 2f, listener, Looper.getMainLooper())
+                    }
+                    if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                        lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 2f, listener, Looper.getMainLooper())
+                    }
+                }
+            }
         } catch (e: SecurityException) {
             Log.e(TAG, "Missing location permission for FGS: ${e.message}")
+        } catch (e: Exception) {
+            Log.e(TAG, "Error registering location updates: ${e.message}")
         }
 
         connectTelemetryWebSocket()
@@ -190,6 +259,7 @@ class SensorMonitorService : Service(), SensorEventListener {
         try {
             sensorManager.unregisterListener(this)
             fusedLocationClient.removeLocationUpdates(locationCallback)
+            nativeLocationListener?.let { nativeLocationManager?.removeUpdates(it) }
             telemetryWebSocket?.close(1000, "Service stopped")
             telemetryWebSocket = null
             stopForeground(STOP_FOREGROUND_REMOVE)
@@ -208,8 +278,10 @@ class SensorMonitorService : Service(), SensorEventListener {
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                Log.w(TAG, "Telemetry WebSocket error: ${t.message}. Retrying in 5s...")
-                handler.postDelayed({ connectTelemetryWebSocket() }, 5000L)
+                Log.w(TAG, "Telemetry WebSocket error: ${t.message}. Retrying in 4s...")
+                handler.postDelayed({
+                    if (telemetryWebSocket != null) connectTelemetryWebSocket()
+                }, 4000L)
             }
         })
     }
@@ -224,7 +296,6 @@ class SensorMonitorService : Service(), SensorEventListener {
         val magnitude = fallEngine.processSensorSample(x, y, z)
 
         val now = System.currentTimeMillis()
-        // Send continuous telemetry every 250ms (4Hz)
         if (now - lastTelemetrySendTime > 250) {
             lastTelemetrySendTime = now
 
@@ -261,13 +332,9 @@ class SensorMonitorService : Service(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
-    /**
-     * Handles detected or simulated fall.
-     */
     private fun handleFallDetected(peakGForce: Double, isSimulated: Boolean, forceSafeZone: Boolean? = null) {
         val effectiveInSafeZone = forceSafeZone ?: inSafeZone
 
-        // Prepare emergency payload
         val alertPayload = TelemetryData(
             type = "FALL_TRIGGER",
             timestamp = System.currentTimeMillis(),
@@ -281,11 +348,9 @@ class SensorMonitorService : Service(), SensorEventListener {
             notes = if (effectiveInSafeZone) "Impact inside Safe Zone geofence" else "High impact outside Safe Zone"
         )
 
-        // Transmit immediately to openSUSE Host Decision Agent
         telemetryWebSocket?.send(gson.toJson(alertPayload))
 
-        // If Safe Zone suppression is enabled AND device is inside safe zone:
-        // openSUSE host AI agent logs this as WITHHELD. We log it and avoid waking full screen if suppressed.
+        // Safe Zone suppression check
         if (prefs.isSafeZoneEnabled && effectiveInSafeZone && !isSimulated) {
             Log.i(TAG, "Fall event withheld locally due to active Safe Zone geofence.")
             return
@@ -295,15 +360,13 @@ class SensorMonitorService : Service(), SensorEventListener {
         wakeDeviceAndLaunchEmergencyActivity(peakGForce, effectiveInSafeZone)
     }
 
-    /**
-     * Android 14-16 compliant Full-Screen Intent execution.
-     * Wakes the device, turns the screen on, and surfaces EmergencyActivity.
-     */
     private fun wakeDeviceAndLaunchEmergencyActivity(peakGForce: Double, insideSafeZone: Boolean) {
-        // 1. Acquire WakeLock to wake CPU & Screen
-        wakeLock?.acquire(30000L) // hold wake lock for 30 seconds
+        try {
+            wakeLock?.acquire(30000L)
+        } catch (e: Exception) {
+            Log.w(TAG, "WakeLock acquire caught: ${e.message}")
+        }
 
-        // 2. Prepare target Intent
         val emergencyIntent = Intent(this, EmergencyActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
@@ -321,7 +384,6 @@ class SensorMonitorService : Service(), SensorEventListener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        // 3. Build High-Priority Alarm Notification with Full-Screen Intent
         val notification = NotificationCompat.Builder(this, CHANNEL_ID_EMERGENCY)
             .setSmallIcon(R.drawable.ic_emergency)
             .setContentTitle("🚨 CRITICAL EMERGENCY DETECTED!")
@@ -332,13 +394,12 @@ class SensorMonitorService : Service(), SensorEventListener {
             .setAutoCancel(false)
             .setOngoing(true)
             .setContentIntent(fullScreenPendingIntent)
-            .setFullScreenIntent(fullScreenPendingIntent, true) // Key Android Full-Screen Intent API!
+            .setFullScreenIntent(fullScreenPendingIntent, true)
             .build()
 
         val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         notificationManager.notify(EMERGENCY_NOTIFICATION_ID, notification)
 
-        // 4. Also call startActivity as backup in case device is already unlocked
         try {
             startActivity(emergencyIntent)
         } catch (e: Exception) {
@@ -367,7 +428,6 @@ class SensorMonitorService : Service(), SensorEventListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
 
-            // Background Monitor Channel (Low importance)
             val monitorChannel = NotificationChannel(
                 CHANNEL_ID_MONITOR,
                 "Sensor Monitor Background Service",
@@ -376,7 +436,6 @@ class SensorMonitorService : Service(), SensorEventListener {
                 description = "Shows persistent status of the background sensor monitor."
             }
 
-            // High Priority Emergency Alarm Channel (High importance, sound, vibration)
             val emergencyChannel = NotificationChannel(
                 CHANNEL_ID_EMERGENCY,
                 "Critical Emergency Alarm & Full-Screen Alerts",
@@ -394,8 +453,12 @@ class SensorMonitorService : Service(), SensorEventListener {
 
     override fun onDestroy() {
         stopMonitoring()
-        wakeLock?.let {
-            if (it.isHeld) it.release()
+        try {
+            wakeLock?.let {
+                if (it.isHeld) it.release()
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "WakeLock release caught: ${e.message}")
         }
         super.onDestroy()
     }

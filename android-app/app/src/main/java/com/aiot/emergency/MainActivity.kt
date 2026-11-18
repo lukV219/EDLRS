@@ -29,6 +29,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var binding: ActivityMainBinding
     private lateinit var prefs: PreferencesManager
     private var isServiceRunning = false
+    private var isReceiverRegistered = false
 
     private val requiredPermissions = buildList {
         add(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -149,22 +150,34 @@ class MainActivity : AppCompatActivity() {
             val fusedClient = LocationServices.getFusedLocationProviderClient(this)
             fusedClient.lastLocation.addOnSuccessListener { location ->
                 if (location != null) {
-                    binding.etSafeLat.setText(location.latitude.toString())
-                    binding.etSafeLon.setText(location.longitude.toString())
-                    prefs.safeLatitude = location.latitude
-                    prefs.safeLongitude = location.longitude
-                    Toast.makeText(
-                        this,
-                        "Safe Zone set to current coordinates: ${location.latitude}, ${location.longitude}",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    applySafeZoneLocation(location.latitude, location.longitude)
                 } else {
-                    Toast.makeText(this, "Could not acquire current GPS location. Try again outdoors.", Toast.LENGTH_SHORT).show()
+                    // Try native LocationManager as fallback
+                    val lm = getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
+                    val netLoc = lm?.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
+                        ?: lm?.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER)
+                    if (netLoc != null) {
+                        applySafeZoneLocation(netLoc.latitude, netLoc.longitude)
+                    } else {
+                        Toast.makeText(this, "Acquiring GPS fix... Keep phone still or test outdoors.", Toast.LENGTH_SHORT).show()
+                    }
                 }
             }
         } catch (e: SecurityException) {
             Toast.makeText(this, "Location permission required.", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    private fun applySafeZoneLocation(lat: Double, lon: Double) {
+        binding.etSafeLat.setText(lat.toString())
+        binding.etSafeLon.setText(lon.toString())
+        prefs.safeLatitude = lat
+        prefs.safeLongitude = lon
+        Toast.makeText(
+            this,
+            "Safe Zone updated to: ${"%.5f".format(lat)}, ${"%.5f".format(lon)}",
+            Toast.LENGTH_SHORT
+        ).show()
     }
 
     private fun toggleBackgroundService() {
@@ -236,20 +249,30 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val filter = IntentFilter(SensorMonitorService.BROADCAST_TELEMETRY)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            registerReceiver(telemetryReceiver, filter, RECEIVER_NOT_EXPORTED)
-        } else {
-            registerReceiver(telemetryReceiver, filter)
+        if (!isReceiverRegistered) {
+            val filter = IntentFilter(SensorMonitorService.BROADCAST_TELEMETRY)
+            try {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    registerReceiver(telemetryReceiver, filter, RECEIVER_NOT_EXPORTED)
+                } else {
+                    registerReceiver(telemetryReceiver, filter)
+                }
+                isReceiverRegistered = true
+            } catch (e: Exception) {
+                // Ignore register error
+            }
         }
     }
 
     override fun onPause() {
         super.onPause()
-        try {
-            unregisterReceiver(telemetryReceiver)
-        } catch (e: Exception) {
-            // Receiver not registered
+        if (isReceiverRegistered) {
+            try {
+                unregisterReceiver(telemetryReceiver)
+            } catch (e: Exception) {
+                // Receiver not registered
+            }
+            isReceiverRegistered = false
         }
     }
 }

@@ -11,7 +11,7 @@
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
     
-    <!-- Chart.js & Leaflet.js -->
+    <!-- Chart.js & Leaflet.js with OpenStreetMap -->
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
@@ -80,39 +80,65 @@
             </div>
         </section>
 
-        <!-- Column 2: GPS Geofence & Safe Zone Map -->
+        <!-- Column 2: OpenStreetMap GPS Geofence & Safe Zone -->
         <section class="card map-card">
             <div class="card-header">
-                <h2><i class="fa-solid fa-map-location-dot"></i> GPS Geofence & Safe Zone Context</h2>
+                <h2><i class="fa-solid fa-map-location-dot"></i> GPS Geofence (OpenStreetMap)</h2>
                 <div class="zone-badge safe" id="zoneBadge">ZONE: UNKNOWN</div>
             </div>
-            <div id="map"></div>
+            <div id="mapContainer" style="position:relative; height:240px;">
+                <div id="map" style="height:100%; width:100%;"></div>
+                <!-- Offline Fallback GPS Radar in case internet is restricted -->
+                <div id="offlineRadar" class="offline-radar" style="display:none;">
+                    <div class="radar-circle ring-outer"></div>
+                    <div class="radar-circle ring-mid"></div>
+                    <div class="radar-circle ring-safe" id="radarSafeZone"></div>
+                    <div class="radar-pin" id="radarDevicePin"></div>
+                    <div class="radar-legend">
+                        <span><i class="fa-solid fa-circle" style="color:#00e676"></i> Safe Zone</span>
+                        <span><i class="fa-solid fa-location-dot" style="color:#00e5ff"></i> Device</span>
+                    </div>
+                </div>
+            </div>
             <div class="geofence-controls">
                 <div class="geofence-info">
-                    <span>Safe Zone: <strong id="safeZoneDisplay">{{ safe_lat }}, {{ safe_lon }}</strong> (Radius: <span id="radiusDisplay">{{ safe_radius }}</span>m)</span>
-                    <span id="distanceDisplay">Distance: -- m</span>
+                    <span>GPS: <strong id="currentGpsCoords">Awaiting Device GPS Fix…</strong></span>
+                    <span>Safe Zone: <strong id="safeZoneDisplay">{{ safe_lat }}, {{ safe_lon }}</strong> (Radius: <span id="radiusDisplay">{{ safe_radius }}</span>m) &bull; <span id="distanceDisplay">Distance: -- m</span></span>
                 </div>
-                <button class="btn-sm btn-outline" id="btnUpdateSafeZone"><i class="fa-solid fa-crosshairs"></i> Set Center to Current GPS</button>
+                <button class="btn-sm btn-outline" id="btnUpdateSafeZone"><i class="fa-solid fa-crosshairs"></i> Set Safe Zone to Device GPS</button>
             </div>
         </section>
 
-        <!-- Live WebRTC Call Window (Pops up automatically on True Emergency) -->
+        <!-- Live WebRTC Call Window (Real Camera Stream, No Static Placeholders) -->
         <section class="card webrtc-card" id="webrtcCallCard">
             <div class="card-header call-header">
                 <h2><i class="fa-solid fa-video"></i> Live 2-Way Audio/Video Response</h2>
-                <span class="live-pill" id="livePill"><i class="fa-solid fa-circle"></i> LIVE STREAM</span>
+                <span class="live-pill" id="livePill"><i class="fa-solid fa-circle"></i> WEBRTC READY</span>
             </div>
 
-            <div class="video-container">
-                <video id="remoteVideo" autoplay playsinline></video>
+            <div class="video-container" id="videoContainer">
+                <!-- Real HTML5 Video element for Android Camera Feed -->
+                <video id="remoteVideo" autoplay playsinline muted></video>
+                
+                <!-- HUD overlay on top of active video -->
                 <div class="video-overlay-hud" id="videoHud">
-                    <div class="hud-item"><i class="fa-solid fa-triangle-exclamation"></i> CRITICAL FALL DETECTED</div>
+                    <div class="hud-item"><i class="fa-solid fa-triangle-exclamation"></i> LIVE EMERGENCY STREAM</div>
                     <div class="hud-item" id="hudGForce">Impact: 28.5 m/s²</div>
                     <div class="hud-item" id="hudLocation">GPS: 37.7749, -122.4194</div>
                 </div>
-                <div class="no-stream-placeholder" id="noStreamPlaceholder">
-                    <i class="fa-solid fa-tower-broadcast fa-fade"></i>
-                    <p>Awaiting Emergency Trigger to Open Live Audio/Video Stream</p>
+
+                <!-- Dynamic Real-Time Status Banner (Replaces static mockup) -->
+                <div class="stream-status-overlay" id="streamStatusOverlay">
+                    <div class="status-icon-wrapper" id="statusIconWrapper">
+                        <i class="fa-solid fa-video-slash" id="statusIcon"></i>
+                    </div>
+                    <h3 id="statusTitle">Live Camera Stream Standby</h3>
+                    <p id="statusDesc">Awaiting emergency event or manual trigger to start real-time camera feed.</p>
+                    <div class="stream-action-row">
+                        <button class="btn-sm btn-outline" id="btnRequestStream">
+                            <i class="fa-solid fa-rotate"></i> Request Live Camera Feed
+                        </button>
+                    </div>
                 </div>
             </div>
 
@@ -124,8 +150,8 @@
                 <button class="control-btn" id="btnToggleFlashlight" title="Toggle Android Device Flashlight">
                     <i class="fa-solid fa-bolt"></i> Toggle Flashlight
                 </button>
-                <button class="control-btn" id="btnToggleMic" title="Mute/Unmute Admin Microphone">
-                    <i class="fa-solid fa-microphone"></i> Admin Mic (Two-Way)
+                <button class="control-btn" id="btnToggleAudio" title="Mute/Unmute Video Audio">
+                    <i class="fa-solid fa-volume-high"></i> <span id="audioBtnText">Unmute Audio</span>
                 </button>
                 <button class="control-btn btn-danger" id="btnCancelEmergency" title="Dismiss Alert and Close Call">
                     <i class="fa-solid fa-phone-slash"></i> End Emergency
@@ -165,16 +191,16 @@
         <div class="sim-title"><i class="fa-solid fa-flask"></i> Emergency Test & Simulation Suite:</div>
         <div class="sim-actions">
             <button class="btn btn-emergency" id="simFallSpike">
-                <i class="fa-solid fa-person-falling-burst"></i> Simulate Hard Fall (>25 m/s²) Outside Safe Zone (True Emergency)
+                <i class="fa-solid fa-person-falling-burst"></i> Simulate Hard Fall (>25 m/s²) Outside Safe Zone
             </button>
             <button class="btn btn-safe" id="simSafeFall">
-                <i class="fa-solid fa-shield-halved"></i> Simulate Fall Inside Safe Zone (Withheld Action)
+                <i class="fa-solid fa-shield-halved"></i> Simulate Fall Inside Safe Zone (Withheld)
             </button>
             <button class="btn btn-secondary" id="simNormalWalk">
-                <i class="fa-solid fa-person-walking"></i> Simulate Normal Walking (Non-Emergency)
+                <i class="fa-solid fa-person-walking"></i> Simulate Normal Walking
             </button>
             <button class="btn btn-outline" id="btnMuteSiren">
-                <i class="fa-solid fa-volume-xmark"></i> Mute Siren Audio
+                <i class="fa-solid fa-volume-xmark"></i> Mute Host Siren
             </button>
         </div>
     </footer>

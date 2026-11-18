@@ -1,7 +1,6 @@
 package com.aiot.emergency.webrtc
 
 import android.content.Context
-import android.hardware.camera2.CameraAccessException
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
@@ -11,6 +10,7 @@ import org.webrtc.*
 /**
  * Handles WebRTC PeerConnection, Camera2 video capturing, two-way audio streaming,
  * and remote hardware controls (camera switch & flashlight torch).
+ * Hardened with defensive guards against Double-Init, Camera-in-Use, and hardware encoder failures.
  */
 class WebRtcClient(
     private val context: Context,
@@ -31,6 +31,7 @@ class WebRtcClient(
     private var localAudioTrack: AudioTrack? = null
 
     private var isTorchOn = false
+    private var isRendererInitialized = false
     private var currentCameraId: String? = null
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
@@ -49,74 +50,104 @@ class WebRtcClient(
     }
 
     private fun initEglAndRenderer() {
-        localRenderer.init(eglBase.eglBaseContext, null)
-        localRenderer.setEnableHardwareScaler(true)
-        localRenderer.setMirror(false)
+        if (!isRendererInitialized) {
+            try {
+                localRenderer.init(eglBase.eglBaseContext, null)
+                localRenderer.setEnableHardwareScaler(true)
+                localRenderer.setMirror(false)
+                isRendererInitialized = true
+                Log.d(TAG, "SurfaceViewRenderer initialized successfully.")
+            } catch (e: Exception) {
+                Log.w(TAG, "Renderer initialization skipped/already active: ${e.message}")
+            }
+        }
     }
 
     private fun configureAudioSettings() {
-        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        audioManager.isSpeakerphoneOn = true
+        try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            audioManager.isSpeakerphoneOn = true
+        } catch (e: Exception) {
+            Log.w(TAG, "Audio manager configuration warning: ${e.message}")
+        }
     }
 
     private fun initPeerConnectionFactory() {
-        val initializationOptions = PeerConnectionFactory.InitializationOptions.builder(context)
-            .setEnableInternalTracer(true)
-            .createInitializationOptions()
-        PeerConnectionFactory.initialize(initializationOptions)
+        try {
+            val initializationOptions = PeerConnectionFactory.InitializationOptions.builder(context)
+                .setEnableInternalTracer(true)
+                .createInitializationOptions()
+            PeerConnectionFactory.initialize(initializationOptions)
 
-        val encoderFactory = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
-        val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
+            val encoderFactory = DefaultVideoEncoderFactory(eglBase.eglBaseContext, true, true)
+            val decoderFactory = DefaultVideoDecoderFactory(eglBase.eglBaseContext)
 
-        peerConnectionFactory = PeerConnectionFactory.builder()
-            .setVideoEncoderFactory(encoderFactory)
-            .setVideoDecoderFactory(decoderFactory)
-            .setOptions(PeerConnectionFactory.Options())
-            .createPeerConnectionFactory()
+            peerConnectionFactory = PeerConnectionFactory.builder()
+                .setVideoEncoderFactory(encoderFactory)
+                .setVideoDecoderFactory(decoderFactory)
+                .setOptions(PeerConnectionFactory.Options())
+                .createPeerConnectionFactory()
+        } catch (e: Exception) {
+            Log.e(TAG, "Error initializing PeerConnectionFactory: ${e.message}", e)
+        }
     }
 
-    fun startLocalMedia() {
-        val factory = peerConnectionFactory ?: return
+    fun startLocalMedia(): Boolean {
+        val factory = peerConnectionFactory ?: return false
 
-        // Setup Video Track
-        surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglBase.eglBaseContext)
-        videoCapturer = createCameraCapturer()
-        videoCapturer?.let { capturer ->
-            localVideoSource = factory.createVideoSource(capturer.isScreencast)
-            capturer.initialize(surfaceTextureHelper, context, localVideoSource!!.capturerObserver)
-            capturer.startCapture(VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS)
+        try {
+            // Setup Video Track
+            surfaceTextureHelper = SurfaceTextureHelper.create("CaptureThread", eglBase.eglBaseContext)
+            videoCapturer = createCameraCapturer()
+            if (videoCapturer != null) {
+                localVideoSource = factory.createVideoSource(videoCapturer!!.isScreencast)
+                videoCapturer?.initialize(surfaceTextureHelper, context, localVideoSource!!.capturerObserver)
+                videoCapturer?.startCapture(VIDEO_WIDTH, VIDEO_HEIGHT, VIDEO_FPS)
 
-            localVideoTrack = factory.createVideoTrack("ARDAMSv0", localVideoSource)
-            localVideoTrack?.addSink(localRenderer)
+                localVideoTrack = factory.createVideoTrack("ARDAMSv0", localVideoSource)
+                localVideoTrack?.addSink(localRenderer)
+                Log.d(TAG, "Local video track attached to renderer.")
+            } else {
+                Log.w(TAG, "No valid Camera2 capturer created (permission or device unavailable).")
+                return false
+            }
+
+            // Setup Audio Track
+            val audioConstraints = MediaConstraints().apply {
+                mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
+                mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
+            }
+            localAudioSource = factory.createAudioSource(audioConstraints)
+            localAudioTrack = factory.createAudioTrack("ARDAMSa0", localAudioSource)
+            return true
+        } catch (e: Exception) {
+            Log.e(TAG, "startLocalMedia failed: ${e.message}", e)
+            return false
         }
-
-        // Setup Audio Track
-        val audioConstraints = MediaConstraints().apply {
-            mandatory.add(MediaConstraints.KeyValuePair("googEchoCancellation", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googAutoGainControl", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googHighpassFilter", "true"))
-            mandatory.add(MediaConstraints.KeyValuePair("googNoiseSuppression", "true"))
-        }
-        localAudioSource = factory.createAudioSource(audioConstraints)
-        localAudioTrack = factory.createAudioTrack("ARDAMSa0", localAudioSource)
     }
 
     private fun createCameraCapturer(): CameraVideoCapturer? {
-        val enumerator = Camera2Enumerator(context)
-        val deviceNames = enumerator.deviceNames
+        try {
+            val enumerator = Camera2Enumerator(context)
+            val deviceNames = enumerator.deviceNames
 
-        // Prefer back camera for scene overview; fall back to front
-        for (deviceName in deviceNames) {
-            if (enumerator.isBackFacing(deviceName)) {
-                currentCameraId = deviceName
-                return enumerator.createCapturer(deviceName, null)
+            // Prefer back camera for scene overview; fall back to front
+            for (deviceName in deviceNames) {
+                if (enumerator.isBackFacing(deviceName)) {
+                    currentCameraId = deviceName
+                    return enumerator.createCapturer(deviceName, null)
+                }
             }
-        }
-        for (deviceName in deviceNames) {
-            if (enumerator.isFrontFacing(deviceName)) {
-                currentCameraId = deviceName
-                return enumerator.createCapturer(deviceName, null)
+            for (deviceName in deviceNames) {
+                if (enumerator.isFrontFacing(deviceName)) {
+                    currentCameraId = deviceName
+                    return enumerator.createCapturer(deviceName, null)
+                }
             }
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to enumerate Camera2 devices: ${e.message}", e)
         }
         return null
     }
@@ -166,8 +197,12 @@ class WebRtcClient(
         })
 
         // Add local tracks to PeerConnection
-        localVideoTrack?.let { peerConnection?.addTrack(it, listOf("ARDAMS")) }
-        localAudioTrack?.let { peerConnection?.addTrack(it, listOf("ARDAMS")) }
+        try {
+            localVideoTrack?.let { peerConnection?.addTrack(it, listOf("ARDAMS")) }
+            localAudioTrack?.let { peerConnection?.addTrack(it, listOf("ARDAMS")) }
+        } catch (e: Exception) {
+            Log.e(TAG, "Error adding tracks to PeerConnection: ${e.message}", e)
+        }
     }
 
     fun startCallAsCaller() {
@@ -181,6 +216,7 @@ class WebRtcClient(
                 peerConnection?.setLocalDescription(object : SdpObserver {
                     override fun onCreateSuccess(p0: SessionDescription?) {}
                     override fun onSetSuccess() {
+                        Log.d(TAG, "Local description set. Sending offer to openSUSE host.")
                         signalingClient.sendOffer(sdp)
                     }
                     override fun onCreateFailure(p0: String?) {}
@@ -202,7 +238,7 @@ class WebRtcClient(
         peerConnection?.setRemoteDescription(object : SdpObserver {
             override fun onCreateSuccess(p0: SessionDescription?) {}
             override fun onSetSuccess() {
-                Log.d(TAG, "Remote answer set successfully")
+                Log.d(TAG, "Remote answer set successfully. Stream active!")
             }
             override fun onCreateFailure(p0: String?) {}
             override fun onSetFailure(error: String?) {
@@ -215,9 +251,6 @@ class WebRtcClient(
         peerConnection?.addIceCandidate(candidate)
     }
 
-    /**
-     * Remote or local trigger to switch between front and back camera.
-     */
     fun switchCamera(onComplete: ((isFront: Boolean) -> Unit)? = null) {
         videoCapturer?.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
             override fun onCameraSwitchDone(isFrontCamera: Boolean) {
@@ -232,12 +265,8 @@ class WebRtcClient(
         })
     }
 
-    /**
-     * Remote or local trigger to toggle the rear flashlight / torch.
-     */
     fun toggleTorch(): Boolean {
         try {
-            val enumerator = Camera2Enumerator(context)
             for (id in cameraManager.cameraIdList) {
                 val characteristics = cameraManager.getCameraCharacteristics(id)
                 val hasFlash = characteristics.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
@@ -250,8 +279,8 @@ class WebRtcClient(
                     return isTorchOn
                 }
             }
-        } catch (e: CameraAccessException) {
-            Log.e(TAG, "Failed to toggle flashlight torch: ${e.message}", e)
+        } catch (e: Exception) {
+            Log.w(TAG, "Flashlight toggle safely caught (camera session in use): ${e.message}")
         }
         return false
     }
@@ -259,7 +288,7 @@ class WebRtcClient(
     fun close() {
         try {
             if (isTorchOn) {
-                toggleTorch() // turn off torch before closing
+                toggleTorch()
             }
             videoCapturer?.stopCapture()
             videoCapturer?.dispose()
@@ -281,7 +310,10 @@ class WebRtcClient(
             peerConnectionFactory?.dispose()
             peerConnectionFactory = null
 
-            localRenderer.release()
+            if (isRendererInitialized) {
+                localRenderer.release()
+                isRendererInitialized = false
+            }
             eglBase.release()
 
             audioManager.mode = AudioManager.MODE_NORMAL

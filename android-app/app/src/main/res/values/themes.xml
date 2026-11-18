@@ -14,9 +14,7 @@
     <!-- Full-Screen Emergency Activity Theme -->
     <style name="Theme.EmergencySystem.FullScreen" parent="Theme.EmergencySystem">
         <item name="android:windowFullscreen">true</item>
-        <item name="android:windowShowWhenLocked">true</item>
-        <item name="android:windowTurnScreenOn">true</item>
-        <item name="android:windowKeepScreenOn">true</item>
+        <item name="android:windowNoTitle">true</item>
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>
     </style>

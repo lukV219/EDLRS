@@ -1,16 +1,20 @@
 package com.aiot.emergency
 
+import android.Manifest
 import android.app.KeyguardManager
 import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.util.Log
 import android.view.View
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
 import com.aiot.emergency.databinding.ActivityEmergencyBinding
 import com.aiot.emergency.utils.PreferencesManager
 import com.aiot.emergency.webrtc.SignalingClient
@@ -23,6 +27,7 @@ import org.webrtc.SessionDescription
  * - Displays over Keyguard / Lock Screen (showWhenLocked, turnScreenOn)
  * - Automatically connects WebRTC live 2-way audio & video stream to openSUSE admin dashboard
  * - Listens for and executes remote admin commands (Toggle Torch, Switch Camera, Cancel Alarm)
+ * - Guarded against crashes if camera permission was not pre-granted.
  */
 class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener {
 
@@ -34,6 +39,10 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isFlashlightOn = false
+
+    companion object {
+        private const val TAG = "EmergencyActivity"
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -53,21 +62,25 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
      * Wakes screen, turns on display, and allows activity to appear above lock screen.
      */
     private fun unlockAndTurnScreenOn() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
-            setShowWhenLocked(true)
-            setTurnScreenOn(true)
-            val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
-            keyguardManager.requestDismissKeyguard(this, null)
-        } else {
-            @Suppress("DEPRECATION")
-            window.addFlags(
-                WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
-                WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
-            )
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+                setShowWhenLocked(true)
+                setTurnScreenOn(true)
+                val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
+                keyguardManager.requestDismissKeyguard(this, null)
+            } else {
+                @Suppress("DEPRECATION")
+                window.addFlags(
+                    WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED or
+                    WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+                    WindowManager.LayoutParams.FLAG_DISMISS_KEYGUARD
+                )
+            }
+            window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } catch (e: Exception) {
+            Log.e(TAG, "Screen wakeup error: ${e.message}")
         }
-        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
     }
 
     private fun displayIntentTelemetry() {
@@ -77,10 +90,10 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
         val inSafeZone = intent.getBooleanExtra("IN_SAFE_ZONE", false)
 
         binding.tvHudGForce.text = "Peak Impact: ${"%.1f".format(peakGForce)} m/s²"
-        binding.tvHudGps.text = "GPS: ${"%.5f".format(lat)}, ${"%.5f".format(lon)}"
+        binding.tvHudGps.text = if (lat != 0.0 && lon != 0.0) "GPS: ${"%.5f".format(lat)}, ${"%.5f".format(lon)}" else "GPS: Acquiring fix…"
         binding.tvHudSafeZone.text = if (inSafeZone) "Zone: INSIDE SAFE ZONE" else "Zone: OUTSIDE SAFE ZONE"
         binding.tvHudSafeZone.setTextColor(
-            getColor(if (inSafeZone) R.color.safe_green else R.color.emergency_red)
+            ContextCompat.getColor(this, if (inSafeZone) R.color.safe_green else R.color.emergency_red)
         )
     }
 
@@ -108,23 +121,41 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
     }
 
     private fun initWebRtcAndSignaling() {
+        val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+        val hasAudio = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+
         val signalingUrl = prefs.getWsSignalingUrl()
         binding.tvStreamStatus.text = "Connecting to Host: $signalingUrl…"
 
         signalingClient = SignalingClient(signalingUrl, this)
-
-        webRtcClient = WebRtcClient(
-            context = this,
-            localRenderer = binding.webrtcVideoView,
-            signalingClient = signalingClient!!
-        )
-
-        // Start capturing local camera and microphone
-        webRtcClient?.startLocalMedia()
-        webRtcClient?.createPeerConnection()
-
-        // Connect signaling socket
         signalingClient?.connect()
+
+        if (!hasCamera || !hasAudio) {
+            binding.tvStreamStatus.text = "⚠️ Camera/Mic Permission Not Granted on Device"
+            showCommandBanner("⚠️ CAMERA PERMISSION NOT GRANTED")
+            signalingClient?.sendCommand("STATUS:CAMERA_PERMISSION_NOT_GRANTED")
+            return
+        }
+
+        try {
+            webRtcClient = WebRtcClient(
+                context = this,
+                localRenderer = binding.webrtcVideoView,
+                signalingClient = signalingClient!!
+            )
+
+            // Start capturing local camera and microphone
+            val mediaStarted = webRtcClient?.startLocalMedia() == true
+            if (mediaStarted) {
+                webRtcClient?.createPeerConnection()
+                signalingClient?.sendCommand("STATUS:CAMERA_CONNECTED")
+            } else {
+                binding.tvStreamStatus.text = "⚠️ Camera in use or unavailable"
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "WebRTC initialization error: ${e.message}", e)
+            binding.tvStreamStatus.text = "Stream init error: ${e.message}"
+        }
     }
 
     // --- SignalingClient.SignalingListener Callbacks ---
@@ -132,19 +163,16 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
     override fun onConnected() {
         mainHandler.post {
             binding.tvStreamStatus.text = getString(R.string.connected_streaming)
-            showCommandBanner("Signaling Connected. Initiating WebRTC Stream…")
-            // Send Offer to Admin Dashboard
+            showCommandBanner("Connected to Host. Streaming Live Video…")
             webRtcClient?.startCallAsCaller()
         }
     }
 
-    override fun onRemoteOfferReceived(sdp: SessionDescription) {
-        // Android client is caller, but if dashboard offers, handle it
-    }
+    override fun onRemoteOfferReceived(sdp: SessionDescription) {}
 
     override fun onRemoteAnswerReceived(sdp: SessionDescription) {
         mainHandler.post {
-            showCommandBanner("Admin Dashboard connected. Live Call Active.")
+            showCommandBanner("Live 2-Way Audio/Video Connected!")
             webRtcClient?.onRemoteAnswerReceived(sdp)
         }
     }
@@ -170,13 +198,18 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
                     toggleFlashlight()
                 }
 
+                "REGENERATE_OFFER", "REQUEST_STREAM" -> {
+                    showCommandBanner("Host requested live camera stream…")
+                    webRtcClient?.startCallAsCaller()
+                }
+
                 "CANCEL_EMERGENCY", "END_CALL" -> {
                     showCommandBanner("Remote Command: Emergency Dismissed by Admin")
                     mainHandler.postDelayed({ cancelEmergency() }, 1000L)
                 }
 
                 else -> {
-                    showCommandBanner("Remote Command: $command")
+                    showCommandBanner("Remote: $command")
                 }
             }
         }
@@ -184,14 +217,14 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
 
     override fun onDisconnected() {
         mainHandler.post {
-            binding.tvStreamStatus.text = "Signaling disconnected. Retrying..."
+            binding.tvStreamStatus.text = "Signaling disconnected. Retrying…"
         }
     }
 
     override fun onError(error: String) {
         mainHandler.post {
             binding.tvStreamStatus.text = "Stream error: $error"
-            Toast.makeText(this, "Host stream error: $error", Toast.LENGTH_SHORT).show()
+            Log.w(TAG, "Host stream error: $error")
         }
     }
 
@@ -207,19 +240,23 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
     }
 
     private fun cancelEmergency() {
-        // Send cancel alert command to signaling so admin dashboard knows
-        signalingClient?.sendCommand("CANCEL_EMERGENCY")
-
-        // Dismiss persistent emergency notification
-        val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        notificationManager.cancel(SensorMonitorService.EMERGENCY_NOTIFICATION_ID)
-
+        try {
+            signalingClient?.sendCommand("CANCEL_EMERGENCY")
+            val notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            notificationManager.cancel(SensorMonitorService.EMERGENCY_NOTIFICATION_ID)
+        } catch (e: Exception) {
+            Log.e(TAG, "Cancel error: ${e.message}")
+        }
         finish()
     }
 
     override fun onDestroy() {
-        webRtcClient?.close()
-        signalingClient?.disconnect()
+        try {
+            webRtcClient?.close()
+            signalingClient?.disconnect()
+        } catch (e: Exception) {
+            Log.e(TAG, "Destroy error: ${e.message}")
+        }
         super.onDestroy()
     }
 }

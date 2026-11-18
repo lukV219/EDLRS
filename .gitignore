@@ -1,0 +1,82 @@
+# ==============================================================================
+# AIoT Emergency Detection System - Root .gitignore
+# ==============================================================================
+
+# ----------------- Android & Gradle Build Artifacts -----------------
+.gradle/
+**/android-app/.gradle/
+build/
+**/build/
+app/build/
+.kotlin/
+**/.kotlin/
+
+# Android Package outputs
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Android Studio & SDK Local Configuration (Sensitive paths & keystores)
+local.properties
+**/local.properties
+*.keystore
+*.jks
+*.p12
+google-services.json
+
+# IDE & Editor Files
+.idea/
+**/.idea/
+*.iml
+*.iws
+*.ipr
+.vscode/
+.project
+.classpath
+.settings/
+
+# ----------------- Python & openSUSE Server -----------------
+# Virtual Environments
+venv/
+**/venv/
+env/
+.venv/
+ENV/
+
+# Byte-compiled / optimized files
+__pycache__/
+**/__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime SQLite Database & Decision Logs (Local runtime data)
+*.db
+*.db-journal
+*.sqlite
+*.sqlite3
+emergency_system.db
+**/emergency_system.db
+*.log
+
+# Python Distribution / Package artifacts
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# Secrets & Environment Variables
+.env
+.env.*
+*.env
+config.local.*
+
+# ----------------- OS / System Artifacts -----------------
+.DS_Store
+Thumbs.db
+ehthumbs.db
+desktop.ini
+*.swp
+*.swo
+*~

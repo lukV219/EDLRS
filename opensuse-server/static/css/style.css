@@ -303,7 +303,7 @@ body.dark-theme {
 }
 
 .live-pill {
-    background: var(--emergency-red);
+    background: #475569;
     color: #fff;
     padding: 4px 10px;
     border-radius: 12px;
@@ -313,12 +313,18 @@ body.dark-theme {
     align-items: center;
     gap: 6px;
     letter-spacing: 0.5px;
+    transition: background-color 0.3s ease;
+}
+
+.live-pill.active {
+    background: var(--emergency-red);
+    box-shadow: 0 0 10px var(--emergency-glow);
 }
 
 .video-container {
     height: 280px;
     position: relative;
-    background: #000;
+    background: #020617;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -330,6 +336,7 @@ body.dark-theme {
     height: 100%;
     object-fit: cover;
     display: none;
+    background: #000;
 }
 
 .video-overlay-hud {
@@ -355,20 +362,113 @@ body.dark-theme {
     color: #fff;
 }
 
-.no-stream-placeholder {
+/* Dynamic Live Stream Status Overlay (Real Status, Zero Placeholders) */
+.stream-status-overlay {
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 12px;
-    color: var(--text-muted);
-    font-size: 0.9rem;
+    justify-content: center;
     text-align: center;
-    padding: 20px;
+    padding: 24px;
+    gap: 10px;
+    color: var(--text-secondary);
+    z-index: 5;
 }
 
-.no-stream-placeholder i {
-    font-size: 3rem;
+.status-icon-wrapper {
+    width: 58px;
+    height: 58px;
+    border-radius: 50%;
+    background: rgba(35, 49, 80, 0.4);
+    border: 1px solid var(--border-color);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.6rem;
+    color: var(--cyan-accent);
+}
+
+.status-icon-wrapper.warning {
+    color: var(--warning-amber);
+    border-color: var(--warning-amber);
+    background: rgba(255, 214, 0, 0.1);
+}
+
+.status-icon-wrapper.error {
+    color: var(--emergency-red);
+    border-color: var(--emergency-red);
+    background: rgba(255, 23, 68, 0.15);
+}
+
+.stream-status-overlay h3 {
+    font-size: 1rem;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.stream-status-overlay p {
+    font-size: 0.8rem;
+    max-width: 320px;
     color: var(--text-muted);
+}
+
+.stream-action-row {
+    margin-top: 6px;
+}
+
+/* Offline Visual GPS Radar */
+.offline-radar {
+    position: absolute;
+    top: 0;
+    left: 0;
+    width: 100%;
+    height: 100%;
+    background: #0b1329;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.radar-circle {
+    position: absolute;
+    border-radius: 50%;
+    border: 1px dashed rgba(0, 229, 255, 0.25);
+}
+
+.radar-circle.ring-outer { width: 220px; height: 220px; }
+.radar-circle.ring-mid { width: 140px; height: 140px; }
+.radar-circle.ring-safe {
+    width: 90px;
+    height: 90px;
+    border: 2px solid var(--safe-green);
+    background: rgba(0, 230, 118, 0.1);
+}
+
+.radar-pin {
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--cyan-accent);
+    box-shadow: 0 0 10px var(--cyan-accent);
+    position: absolute;
+    border: 2px solid #fff;
+    transform: translate(-50%, -50%);
+    transition: all 0.4s ease;
+}
+
+.radar-legend {
+    position: absolute;
+    bottom: 8px;
+    left: 10px;
+    display: flex;
+    gap: 12px;
+    font-size: 0.7rem;
+    font-family: var(--font-mono);
+    color: var(--text-muted);
+    background: rgba(10, 15, 29, 0.8);
+    padding: 3px 8px;
+    border-radius: 4px;
 }
 
 .admin-controls-bar {

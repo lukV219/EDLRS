@@ -52,6 +52,7 @@ dashboard_signaling_sockets: Set[WebSocket] = set()
 # Latest cached system state
 latest_telemetry: Dict = {}
 latest_decision: Dict = {}
+latest_webrtc_offer: Optional[str] = None
 
 class SafeZoneConfig(BaseModel):
     latitude: float
@@ -203,13 +204,26 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
     between Android client (?peer=android) and Admin Dashboard (?peer=dashboard).
     """
     await websocket.accept()
+    global latest_webrtc_offer
     
     if peer == "android":
         android_signaling_sockets.add(websocket)
         logger.info(f"Android client connected to WebRTC signaling. Total: {len(android_signaling_sockets)}")
+        # Notify dashboard that device is connected
+        for ws in list(dashboard_signaling_sockets):
+            try:
+                await ws.send_text(json.dumps({"type": "command", "action": "STATUS:CAMERA_CONNECTED"}))
+            except Exception:
+                pass
     elif peer == "dashboard":
         dashboard_signaling_sockets.add(websocket)
         logger.info(f"Dashboard connected to WebRTC signaling. Total: {len(dashboard_signaling_sockets)}")
+        # If there is a cached active offer, send it immediately
+        if latest_webrtc_offer:
+            try:
+                await websocket.send_text(latest_webrtc_offer)
+            except Exception:
+                pass
     else:
         logger.info(f"Unknown peer connected to signaling: {peer}")
 
@@ -221,13 +235,29 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
 
             # Relay messages between Android and Dashboard
             if peer == "android":
+                if msg_type == "offer":
+                    latest_webrtc_offer = text
+                elif msg_type == "command" and data.get("action") == "CANCEL_EMERGENCY":
+                    latest_webrtc_offer = None
+
                 # Android -> Dashboard (offer, candidate, cancel alert)
                 for ws in list(dashboard_signaling_sockets):
                     try:
                         await ws.send_text(text)
                     except Exception:
                         dashboard_signaling_sockets.discard(ws)
+
             elif peer == "dashboard":
+                if msg_type == "request_offer":
+                    # Ask all android clients to re-send offer
+                    for ws in list(android_signaling_sockets):
+                        try:
+                            await ws.send_text(json.dumps({"type": "command", "action": "REGENERATE_OFFER"}))
+                        except Exception:
+                            pass
+                elif msg_type == "command" and data.get("action") == "CANCEL_EMERGENCY":
+                    latest_webrtc_offer = None
+
                 # Dashboard -> Android (answer, candidate, remote command)
                 for ws in list(android_signaling_sockets):
                     try:
@@ -239,6 +269,7 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
         if peer == "android":
             android_signaling_sockets.discard(websocket)
             logger.info("Android client disconnected from WebRTC signaling.")
+            latest_webrtc_offer = None
         elif peer == "dashboard":
             dashboard_signaling_sockets.discard(websocket)
             logger.info("Dashboard disconnected from WebRTC signaling.")
