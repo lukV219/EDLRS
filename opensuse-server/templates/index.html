@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AIoT Emergency Detection & Live Response Console</title>
+    
+    <!-- Google Fonts & Font Awesome Icons -->
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
+    
+    <!-- Chart.js & Leaflet.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    
+    <!-- Custom CSS -->
+    <link rel="stylesheet" href="/static/css/style.css">
+</head>
+<body class="dark-theme">
+
+    <!-- Top Command Header -->
+    <header class="app-header">
+        <div class="header-left">
+            <div class="logo-icon">
+                <i class="fa-solid fa-shield-heart"></i>
+            </div>
+            <div>
+                <h1>AIoT EMERGENCY RESPONSE CONSOLE</h1>
+                <p class="subtitle">openSUSE Linux Host &bull; Local 100% Private Wi-Fi Monitoring</p>
+            </div>
+        </div>
+
+        <div class="header-right">
+            <div class="status-indicator-badge" id="hostStatusBadge">
+                <span class="status-dot green"></span>
+                <span>HOST ACTIVE</span>
+            </div>
+            <div class="status-indicator-badge" id="androidStatusBadge">
+                <span class="status-dot grey" id="androidDot"></span>
+                <span id="androidStatusText">ANDROID CLIENT: DISCONNECTED</span>
+            </div>
+            <div class="status-indicator-badge emergency-state-badge" id="emergencyBadge">
+                <span id="emergencyStateText">STATE: MONITORING</span>
+            </div>
+        </div>
+    </header>
+
+    <!-- Main Dashboard Grid -->
+    <main class="dashboard-grid">
+
+        <!-- Column 1: Live Sensors & Geofence Context -->
+        <section class="card sensor-card">
+            <div class="card-header">
+                <h2><i class="fa-solid fa-wave-square"></i> Live Accelerometer Telemetry</h2>
+                <div class="chip-gforce" id="chipGForce">9.8 m/s²</div>
+            </div>
+            <div class="chart-container">
+                <canvas id="accelerometerChart"></canvas>
+            </div>
+            <div class="telemetry-readout-grid">
+                <div class="readout-box">
+                    <span class="readout-label">Accel X</span>
+                    <span class="readout-value" id="valX">0.00</span>
+                </div>
+                <div class="readout-box">
+                    <span class="readout-label">Accel Y</span>
+                    <span class="readout-value" id="valY">0.00</span>
+                </div>
+                <div class="readout-box">
+                    <span class="readout-label">Accel Z</span>
+                    <span class="readout-value" id="valZ">9.81</span>
+                </div>
+                <div class="readout-box highlight">
+                    <span class="readout-label">Peak Impact G</span>
+                    <span class="readout-value" id="valPeakG">--</span>
+                </div>
+            </div>
+        </section>
+
+        <!-- Column 2: GPS Geofence & Safe Zone Map -->
+        <section class="card map-card">
+            <div class="card-header">
+                <h2><i class="fa-solid fa-map-location-dot"></i> GPS Geofence & Safe Zone Context</h2>
+                <div class="zone-badge safe" id="zoneBadge">ZONE: UNKNOWN</div>
+            </div>
+            <div id="map"></div>
+            <div class="geofence-controls">
+                <div class="geofence-info">
+                    <span>Safe Zone: <strong id="safeZoneDisplay">{{ safe_lat }}, {{ safe_lon }}</strong> (Radius: <span id="radiusDisplay">{{ safe_radius }}</span>m)</span>
+                    <span id="distanceDisplay">Distance: -- m</span>
+                </div>
+                <button class="btn-sm btn-outline" id="btnUpdateSafeZone"><i class="fa-solid fa-crosshairs"></i> Set Center to Current GPS</button>
+            </div>
+        </section>
+
+        <!-- Live WebRTC Call Window (Pops up automatically on True Emergency) -->
+        <section class="card webrtc-card" id="webrtcCallCard">
+            <div class="card-header call-header">
+                <h2><i class="fa-solid fa-video"></i> Live 2-Way Audio/Video Response</h2>
+                <span class="live-pill" id="livePill"><i class="fa-solid fa-circle"></i> LIVE STREAM</span>
+            </div>
+
+            <div class="video-container">
+                <video id="remoteVideo" autoplay playsinline></video>
+                <div class="video-overlay-hud" id="videoHud">
+                    <div class="hud-item"><i class="fa-solid fa-triangle-exclamation"></i> CRITICAL FALL DETECTED</div>
+                    <div class="hud-item" id="hudGForce">Impact: 28.5 m/s²</div>
+                    <div class="hud-item" id="hudLocation">GPS: 37.7749, -122.4194</div>
+                </div>
+                <div class="no-stream-placeholder" id="noStreamPlaceholder">
+                    <i class="fa-solid fa-tower-broadcast fa-fade"></i>
+                    <p>Awaiting Emergency Trigger to Open Live Audio/Video Stream</p>
+                </div>
+            </div>
+
+            <!-- Admin Remote Controls for Android Client -->
+            <div class="admin-controls-bar">
+                <button class="control-btn" id="btnSwitchCamera" title="Switch between Rear and Front Camera">
+                    <i class="fa-solid fa-camera-rotate"></i> Switch Camera
+                </button>
+                <button class="control-btn" id="btnToggleFlashlight" title="Toggle Android Device Flashlight">
+                    <i class="fa-solid fa-bolt"></i> Toggle Flashlight
+                </button>
+                <button class="control-btn" id="btnToggleMic" title="Mute/Unmute Admin Microphone">
+                    <i class="fa-solid fa-microphone"></i> Admin Mic (Two-Way)
+                </button>
+                <button class="control-btn btn-danger" id="btnCancelEmergency" title="Dismiss Alert and Close Call">
+                    <i class="fa-solid fa-phone-slash"></i> End Emergency
+                </button>
+            </div>
+        </section>
+
+        <!-- Column 3: AI Decision Log & Audit Trail -->
+        <section class="card decisions-card">
+            <div class="card-header">
+                <h2><i class="fa-solid fa-brain"></i> AI Decision Agent Audit Log</h2>
+                <button class="btn-sm btn-outline" id="btnClearLog"><i class="fa-solid fa-eraser"></i> Clear UI</button>
+            </div>
+            <div class="decision-table-wrapper">
+                <table class="decision-table">
+                    <thead>
+                        <tr>
+                            <th>Time</th>
+                            <th>State</th>
+                            <th>Confidence</th>
+                            <th>Peak G</th>
+                            <th>Safe Zone</th>
+                            <th>Action & Reasoning</th>
+                        </tr>
+                    </thead>
+                    <tbody id="decisionTableBody">
+                        <!-- Populated dynamically via WebSocket and API -->
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+    </main>
+
+    <!-- Bottom Simulation Control Bar -->
+    <footer class="simulation-bar">
+        <div class="sim-title"><i class="fa-solid fa-flask"></i> Emergency Test & Simulation Suite:</div>
+        <div class="sim-actions">
+            <button class="btn btn-emergency" id="simFallSpike">
+                <i class="fa-solid fa-person-falling-burst"></i> Simulate Hard Fall (>25 m/s²) Outside Safe Zone (True Emergency)
+            </button>
+            <button class="btn btn-safe" id="simSafeFall">
+                <i class="fa-solid fa-shield-halved"></i> Simulate Fall Inside Safe Zone (Withheld Action)
+            </button>
+            <button class="btn btn-secondary" id="simNormalWalk">
+                <i class="fa-solid fa-person-walking"></i> Simulate Normal Walking (Non-Emergency)
+            </button>
+            <button class="btn btn-outline" id="btnMuteSiren">
+                <i class="fa-solid fa-volume-xmark"></i> Mute Siren Audio
+            </button>
+        </div>
+    </footer>
+
+    <!-- Custom JS -->
+    <script src="/static/js/app.js"></script>
+</body>
+</html>

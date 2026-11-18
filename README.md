@@ -1,0 +1,149 @@
+# AIoT Emergency Detection & Live Response System
+
+A 100% locally hosted, zero-cloud AIoT emergency detection and response system designed for local Wi-Fi operation.
+
+---
+
+## Architecture Overview
+
+```
+                      +------------------------------------------+
+                      |         openSUSE Linux Host Server       |
+                      |  - FastAPI (WebSockets & WebRTC)         |
+                      |  - AI Decision Engine (Safe Zone Filter) |
+                      |  - SQLite Audit Trail Logger             |
+                      |  - Web Admin Dashboard (Charts + Map)    |
+                      +--------------------+---------------------+
+                                           ^
+                          Local Wi-Fi      | 2-Way WebRTC Audio/Video
+                         Signaling & Live  | Remote Admin Commands
+                         Sensor Telemetry  | (Flashlight, Cam, Cancel)
+                                           v
+                      +--------------------+---------------------+
+                      |       Android 16 Client App (Kotlin)     |
+                      |  - Foreground Service (location FGS)     |
+                      |  - Accelerometer G-Force Engine          |
+                      |  - GPS FusedLocation & Geofencing        |
+                      |  - Legal Full-Screen Intent Wakeup       |
+                      |  - EmergencyActivity (WebRTC Streamer)   |
+                      +------------------------------------------+
+```
+
+---
+
+## 1. Project Directory Structure
+
+```
+├── android-app/                          # Android Client (Kotlin / Android SDK 35+)
+│   ├── build.gradle.kts                  # Root Gradle build script
+│   ├── settings.gradle.kts               # Module configuration
+│   ├── gradle.properties                 # JVM and AndroidX settings
+│   └── app/
+│       ├── build.gradle.kts              # App dependencies (WebRTC, Play Services, Coroutines)
+│       ├── proguard-rules.pro            # Proguard preservation for WebRTC and models
+│       └── src/main/
+│           ├── AndroidManifest.xml       # Android 14–16 FGS permissions & activities
+│           ├── java/com/aiot/emergency/
+│           │   ├── MainActivity.kt       # Host IP config, safe-zone setup, service controls
+│           │   ├── EmergencyActivity.kt  # Full-screen lockscreen wakeup & WebRTC caller
+│           │   ├── SensorMonitorService.kt # Foreground service reading sensors & GPS
+│           │   ├── sensor/
+│           │   │   ├── FallDetectionEngine.kt # Impact (>25 m/s²) + 2s stillness detector
+│           │   │   └── TelemetryData.kt       # JSON telemetry model
+│           │   ├── webrtc/
+│           │   │   ├── WebRtcClient.kt        # Camera2 capturer, audio, and peer connection
+│           │   │   └── SignalingClient.kt     # WebSocket signaling client
+│           │   └── utils/
+│           │       ├── SafeZoneHelper.kt      # Geodesic distance & geofence evaluation
+│           │       └── PreferencesManager.kt  # Persistent settings
+│           └── res/                      # XML layouts, drawables, strings, colors, themes
+│
+├── opensuse-server/                      # Host Server (Python / openSUSE Linux)
+│   ├── server.py                         # FastAPI server (WebSockets, WebRTC signaling, API)
+│   ├── decision_agent.py                 # AI Decision Agent & Linux host audible alert
+│   ├── database.py                       # SQLite database schema and logging
+│   ├── requirements.txt                  # Python dependencies
+│   ├── run_server.sh                     # Automated startup script
+│   ├── test_telemetry.py                 # Client simulation test CLI
+│   ├── static/
+│   │   ├── css/style.css                 # Dark glassmorphic incident-room theme
+│   │   └── js/app.js                     # Chart.js, Leaflet map, WebRTC peer connection
+│   └── templates/
+│       └── index.html                    # Admin Web Dashboard UI
+└── README.md
+```
+
+---
+
+## 2. Android Client Specification & Compliance
+
+### Android 14–16 Background Execution & FGS Restrictions
+To strictly adhere to Android 14 (API 34) and Android 15/16 (API 35+) Foreground Service restrictions:
+1. **Background Sensor Monitoring**:
+   - `SensorMonitorService` runs under `android:foregroundServiceType="location"`.
+   - Initiated with `startForeground(ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)`.
+   - Continuous accelerometer ($G = \sqrt{x^2 + y^2 + z^2}$) and GPS tracking without camera/mic access in background.
+2. **Legal Background-to-Foreground Wakeup**:
+   - Because Android strictly blocks background services from silently acquiring the camera or microphone, when an emergency is verified, the service fires a high-priority notification with a **Full-Screen Intent** (`setFullScreenIntent(pendingIntent, true)`) targeting `EmergencyActivity`.
+   - Uses `android.permission.USE_FULL_SCREEN_INTENT`.
+3. **EmergencyActivity Foreground Media**:
+   - Registered with `android:showWhenLocked="true"` and `android:turnScreenOn="true"`.
+   - Wakes the screen, bypasses/dismisses keyguard, and legally initializes WebRTC camera and two-way microphone in the foreground.
+
+---
+
+## 3. openSUSE Host Server Specification
+
+### AI Decision Engine
+Incoming telemetry packets are evaluated through `EmergencyDecisionAgent`:
+* **True Emergency State**:
+  - G-force exceeds configured threshold (e.g. $> 25.0\text{ m/s}^2$) followed by stillness, **AND** coordinates are outside the designated Safe Zone geofence (or manual trigger).
+  - Outcome: Confidence score 0.92–1.00, executes Linux host audible alarm (`\a` + native audio alert), logs to SQLite, expands live WebRTC call window on dashboard.
+* **Non-Emergency / Action Withheld (Safe Zone)**:
+  - High impact spike occurs **INSIDE** the designated Safe Zone geofence (Home / Campus).
+  - Outcome: Confidence 0.88, suppresses noisy emergency sirens/call popup, logs to SQLite audit trail as `WITHHELD_SAFE_ZONE`.
+* **Non-Emergency / Action Withheld (Normal Motion)**:
+  - Normal walking motion ($< 25.0\text{ m/s}^2$).
+  - Outcome: Confidence 0.95, continuous real-time chart update, call suppressed.
+
+---
+
+## 4. Setup and Run Guide
+
+### Step 1: Start openSUSE Host Server
+On openSUSE Linux:
+```bash
+cd opensuse-server
+# Run automated setup script (creates virtual environment and starts server)
+./run_server.sh
+```
+Or manually:
+```bash
+cd opensuse-server
+python3 -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+python3 server.py
+```
+Open your browser to: **`http://localhost:8000`**
+
+### Step 2: Build & Install Android Client
+1. Open the `/android-app` directory in Android Studio.
+2. Build and run on an Android device running Android 14, 15, or 16 connected to the same Wi-Fi network.
+3. In `MainActivity`:
+   - Enter your openSUSE host machine IP (e.g. `192.168.1.100`) and Port (`8000`).
+   - Tap **"Save IP"**.
+   - Configure Safe Zone coordinates or tap **"Use GPS"** to set your current location as safe.
+   - Tap **"Start Background Monitor"**.
+
+### Step 3: Simulation & Testing
+You can simulate client events right from the terminal on openSUSE:
+```bash
+# In another terminal:
+source opensuse-server/venv/bin/activate
+python3 opensuse-server/test_telemetry.py
+```
+Or use the simulation buttons directly on the Admin Dashboard footer:
+- **Simulate Hard Fall (>25 m/s²) Outside Safe Zone**: Triggers instant True Emergency alarm, host siren, and WebRTC call prompt.
+- **Simulate Fall Inside Safe Zone**: Triggers Withheld Action in the audit trail without disrupting the screen.
+- **Simulate Normal Walking**: Verifies live Chart.js accelerometer graph streaming.
