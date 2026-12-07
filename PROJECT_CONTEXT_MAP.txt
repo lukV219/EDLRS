@@ -23,13 +23,14 @@ Repository is a 100% LAN-hosted (no cloud) AIoT emergency system:
 
 Uncommitted work at generation time (do not revert; treat as user work):
   - opensuse-server/datasets/hr_imu_dataset.csv   (dataset rows reworked/reordered)
-  - opensuse-server/heart_rate_dataset.py         (active_scenario -> "AUTO_MIXED_DEMO")
+  - opensuse-server/server.py                     (HR-IMU engine merged in; default "DEMO_REALISTIC_HR")
+  - opensuse-server/heart_rate_dataset.py         (deleted; class now lives in server.py)
 
 --------------------------------------------------------------------------------
 1. TOP-LEVEL TREE (tracked source only; build/venv/ide dirs omitted)
 --------------------------------------------------------------------------------
 .
-├── README.md                                 149 lines  High-level guide (slightly stale)
+├── README.md                                 150 lines  High-level guide (slightly stale)
 ├── PROJECT_CONTEXT_MAP.txt                   THIS FILE
 ├── .gitignore                                Build artifacts, venv, *.db, local.properties
 ├── android-app/                              Kotlin Android client, compileSdk/targetSdk 35, minSdk 26
@@ -63,14 +64,14 @@ Uncommitted work at generation time (do not revert; treat as user work):
 │               │              ic_flashlight, ic_heart_pulse, ic_server, bg_card)
 │               └── values/ (colors.xml, strings.xml, themes.xml)
 └── opensuse-server/                          Python 3 FastAPI host
-    ├── server.py                             580 FastAPI app: HTTP API, 3 WebSockets, lifespan
+    ├── server.py                             719 FastAPI app: HTTP API, 3 WebSockets, lifespan,
+    │                                             HR-IMU dataset engine (class lines 79-211)
     ├── decision_agent.py                     267 Multimodal decision tree + host audible alarm
     ├── database.py                           167 SQLite schema + insert/query helpers
-    ├── heart_rate_dataset.py                 141 HR-IMU CSV loader + live sampling engine
     ├── test_telemetry.py                     102 CLI WebSocket test client (localhost:8000)
     ├── run_server.sh                         36  venv bootstrap + uvicorn runner
     ├── requirements.txt                      7   fastapi, uvicorn, websockets, paho-mqtt, jinja2, ...
-    ├── datasets/hr_imu_dataset.csv           37  Synthetic HR+IMU scenarios (6 scenarios)
+    ├── datasets/hr_imu_dataset.csv          103  Synthetic HR+IMU scenarios (8 scenarios)
     ├── emergency_system.db                    runtime SQLite (gitignored, auto-created)
     ├── templates/index.html                  298 Admin dashboard (Jinja2 template)
     └── static/
@@ -259,7 +260,7 @@ C) Server -> Dashboard (WS /ws/dashboard):
    ANDROID_STATUS    {android_connected}
    CONFIG_UPDATE     {safe_lat, safe_lon, safe_radius, safe_zone_enabled}
    THRESHOLD_UPDATE  {impact_threshold, hr_threshold_bpm}
-   hr_sample shape (heart_rate_dataset.get_current_sample):
+   hr_sample shape (HeartRateDatasetEngine.get_current_sample, in server.py):
      scenario, sample_idx, total_samples, hr_bpm, rr_interval_ms,
      hrv_rmssd_ms, activity_label, dataset_imu_ms2, hr_source,
      baseline_bpm, bpm_delta
@@ -324,14 +325,19 @@ Helpers: init_db(), log_decision(...), log_telemetry(data), get_recent_decisions
 get_recent_telemetry(limit).
 
 --------------------------------------------------------------------------------
-9. HR-IMU DATASET ENGINE (heart_rate_dataset.py + datasets/hr_imu_dataset.csv)
+9. HR-IMU DATASET ENGINE (server.py class + datasets/hr_imu_dataset.csv)
 --------------------------------------------------------------------------------
 CSV columns: scenario, sample_idx, elapsed_sec, hr_bpm, rr_interval_ms,
   hrv_rmssd_ms, imu_ax_g, imu_ay_g, imu_az_g, imu_total_ms2,
   activity_label, is_emergency_hr
-Scenarios present: AUTO_MIXED_DEMO (11 rows, active default), BASELINE_REST,
+Scenarios present: DEMO_REALISTIC_HR (60 rows, ACTIVE DEFAULT; first high-HR
+  row at sample 9, then irregular episodes at ~31 s and ~47 s, three different
+  peaks 146/134/152, ramps + recoveries, 60 s loop), TEST_SUSTAINED_HIGH
+  (6 rows, all >=128 BPM, test-only), AUTO_MIXED_DEMO, BASELINE_REST,
   NORMAL_WALKING, ADL_SUDDEN_SIT, HIGH_EXERTION_JOG, FALL_CARDIAC_STRESS.
-Engine behavior (HeartRateDatasetEngine):
+  DEMO_REALISTIC_HR keeps the first spike quick enough for a demo while avoiding
+  the old tight/highly patterned 7 s cycle; the real/base profiles are unchanged.
+Engine behavior (HeartRateDatasetEngine, defined in server.py lines 79-211):
   - loads CSV into scenarios dict on init; raises if CSV missing.
   - sample_interval_sec = 1.0; is_playing = True; cursor wraps modulo rows.
   - get_current_sample(advance_if_due): advances one row if due, adds
@@ -340,8 +346,10 @@ Engine behavior (HeartRateDatasetEngine):
   - set_scenario(name) resets cursor/time and resumes play.
   - get_next_full_imu_hr_packet(...) exists but is UNUSED by server.
   - list_scenarios() returns count/min/max/avg BPM + sample label.
-Uncommitted change: default active_scenario is now "AUTO_MIXED_DEMO" (was
-"BASELINE_REST"), and CSV rows were reworked (scenario order/labels/values).
+Uncommitted change: default active_scenario is now "DEMO_REALISTIC_HR"
+(earlier "DEMO_FREQUENT_SPIKES" / "AUTO_MIXED_DEMO", originally "BASELINE_REST"),
+and CSV rows were reworked (scenario order/labels/values) plus the realistic
+demo profile and a test-only sustained-high profile added.
 
 --------------------------------------------------------------------------------
 10. ANDROID CLIENT MAP
@@ -576,8 +584,8 @@ Simulation:
 19. The dashboard requires internet for Chart.js/Leaflet/FontAwesome/fonts and
     OSM tiles; without it the map falls back to the offline radar but charts/CDN
     JS may not load at all.
-20. Uncommitted dataset + heart_rate_dataset.py changes are intentional user
-    work. Do not reset them when making unrelated changes.
+20. Uncommitted dataset + server.py changes are intentional user work. Do not
+    reset them when making unrelated changes.
 
 --------------------------------------------------------------------------------
 15. WHERE TO LOOK (task -> exact files / line ranges)
@@ -586,12 +594,14 @@ Modify AI decision rules / confidence / states:
   opensuse-server/decision_agent.py lines 99-267 (evaluate); constants 19-43.
 Add/change HTTP endpoint or WS:
   opensuse-server/server.py:
-    Pydantic models 162-197; HTTP routes 199-367; telemetry WS 385-466;
-    dashboard WS 469-490; signaling WS 504-575; broadcast helper 493-499.
+    HR-IMU engine class 79-211; Pydantic models 302-338; HTTP routes 339-508;
+    telemetry WS 525-607; dashboard WS 608-631; signaling WS 643-716;
+    broadcast helper 632-642.
 Change DB schema or queries:
   opensuse-server/database.py (init_db 26-73, inserts 76-149, queries 152-167).
 Change HR sample stream / add scenario:
-  opensuse-server/heart_rate_dataset.py + opensuse-server/datasets/hr_imu_dataset.csv.
+  opensuse-server/server.py (HeartRateDatasetEngine, lines 79-211) +
+  opensuse-server/datasets/hr_imu_dataset.csv.
 Change dashboard visuals/logic:
   opensuse-server/templates/index.html (DOM) +
   opensuse-server/static/js/app.js (behavior) +
@@ -673,7 +683,8 @@ Recent commits:
   9753115 Initial commit
 Modified but not committed:
   opensuse-server/datasets/hr_imu_dataset.csv
-  opensuse-server/heart_rate_dataset.py
+  opensuse-server/server.py
+  D opensuse-server/heart_rate_dataset.py (class merged into server.py)
 Ignored at runtime: *.db, venv/, build/, .gradle/, .idea/, local.properties.
 
 ================================================================================
