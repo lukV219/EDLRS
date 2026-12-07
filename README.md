@@ -59,7 +59,7 @@ A 100% locally hosted, zero-cloud AIoT emergency detection and response system d
 │           └── res/                      # XML layouts, drawables, strings, colors, themes
 │
 ├── opensuse-server/                      # Host Server (Python / openSUSE Linux)
-│   ├── server.py                         # FastAPI server (WebSockets, WebRTC signaling, API)
+│   ├── server.py                         # FastAPI server (WebSockets, WebRTC signaling, API, HR-IMU dataset engine)
 │   ├── decision_agent.py                 # AI Decision Agent & Linux host audible alert
 │   ├── database.py                       # SQLite database schema and logging
 │   ├── requirements.txt                  # Python dependencies
@@ -147,3 +147,4 @@ Or use the simulation buttons directly on the Admin Dashboard footer:
 - **Simulate Hard Fall (>25 m/s²) Outside Safe Zone**: Triggers instant True Emergency alarm, host siren, and WebRTC call prompt.
 - **Simulate Fall Inside Safe Zone**: Triggers Withheld Action in the audit trail without disrupting the screen.
 - **Simulate Normal Walking**: Verifies live Chart.js accelerometer graph streaming.
+- **Heart-rate demo profiles**: The dashboard's **Dataset Profile** selector defaults to `DEMO_REALISTIC_HR`, a 60-second realistic trace with a first high-HR episode at ~9 s and two more irregular episodes at ~31 s and ~47 s (natural ramps and recoveries, different peaks/durations). Choose `TEST_SUSTAINED_HIGH` only when you need an immediately elevated (>128 BPM) signal to test the emergency pipeline.
