@@ -73,6 +73,15 @@
             android:textStyle="bold" />
 
         <TextView
+            android:id="@+id/tvHudHeartRate"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="Heart Rate: -- BPM"
+            android:textColor="@color/hr_rose"
+            android:textSize="12sp"
+            android:textStyle="bold" />
+
+        <TextView
             android:id="@+id/tvHudGps"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"

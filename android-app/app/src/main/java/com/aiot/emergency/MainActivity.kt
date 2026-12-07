@@ -8,6 +8,7 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -15,14 +16,22 @@ import androidx.core.content.ContextCompat
 import com.aiot.emergency.databinding.ActivityMainBinding
 import com.aiot.emergency.utils.PreferencesManager
 import com.google.android.gms.location.LocationServices
+import com.google.gson.Gson
+import com.google.gson.JsonObject
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 /**
  * MainActivity handles:
- * - Runtime permission requests (Android 14-16 compliance)
- * - Configuration of the openSUSE server IP and port
- * - Configuration of Safe Zone coordinates and geofence toggle
- * - Service lifecycle management (Start/Stop)
- * - Emergency simulation test triggers
+ * - Runtime permissions (Android 14-16 compliance)
+ * - openSUSE Server IP configuration & live HTTP /api/health connection test
+ * - Multimodal Sync thresholds (Motion G-Force + Heart Rate BPM)
+ * - Safe Zone GPS geofence setup
+ * - Foreground service lifecycle
+ * - Test Mode Lab with Fake Heart Rate simulator
  */
 class MainActivity : AppCompatActivity() {
 
@@ -30,6 +39,12 @@ class MainActivity : AppCompatActivity() {
     private lateinit var prefs: PreferencesManager
     private var isServiceRunning = false
     private var isReceiverRegistered = false
+
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .readTimeout(4, TimeUnit.SECONDS)
+        .build()
+    private val gson = Gson()
 
     private val requiredPermissions = buildList {
         add(Manifest.permission.ACCESS_FINE_LOCATION)
@@ -64,11 +79,64 @@ class MainActivity : AppCompatActivity() {
             val lon = intent.getDoubleExtra("LON", 0.0)
             val inSafeZone = intent.getBooleanExtra("IN_SAFE_ZONE", false)
             val distance = intent.getFloatExtra("DISTANCE_SAFE", 0f)
+            val hrBpm = intent.getFloatExtra("HEART_RATE_BPM", 0f)
+            val hrSource = intent.getStringExtra("HR_SOURCE") ?: "DATASET_SYNC"
+            val agentState = intent.getStringExtra("AGENT_STATE") ?: "MONITORING"
+            val reasoning = intent.getStringExtra("AGENT_REASONING") ?: ""
+            val serverConnected = intent.getBooleanExtra("SERVER_CONNECTED", false)
 
-            binding.chipLiveG.text = "${"%.1f".format(gForce)} m/s²"
-            binding.tvCurrentGpsDisplay.text = "Current GPS: ${"%.5f".format(lat)}, ${"%.5f".format(lon)} (${if (inSafeZone) "Inside Safe Zone" else "Outside Safe Zone: ${"%.0f".format(distance)}m"})"
+            // Update Motion Tile
+            binding.tvLiveGValue.text = "${"%.1f".format(gForce)}"
+            val isImpact = gForce >= prefs.gforceThreshold
+            binding.tvMotionBadge.text = if (isImpact) "IMPACT ≥ ${prefs.gforceThreshold}!" else "BASELINE"
+            binding.tvMotionBadge.setTextColor(
+                ContextCompat.getColor(
+                    this@MainActivity,
+                    if (isImpact) R.color.emergency_red else R.color.cyan_accent
+                )
+            )
+
+            // Update Heart Rate Tile
+            if (hrBpm > 0f) {
+                binding.tvLiveHrValue.text = "${"%.0f".format(hrBpm)}"
+                binding.tvHrSourceBadge.text = hrSource.replace("HR_IMU_DATASET:", "")
+                val isHighHr = hrBpm >= prefs.hrThresholdBpm
+                binding.tvLiveHrValue.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (isHighHr) R.color.emergency_red else R.color.hr_rose
+                    )
+                )
+            }
+
+            // Update Connection Pill
+            updateConnectionChip(serverConnected)
+
+            // Update Reasoning Agent Banner
+            binding.tvAgentDecisionState.text = "REASONING AGENT: $agentState"
+            binding.tvAgentDecisionState.setTextColor(
+                ContextCompat.getColor(
+                    this@MainActivity,
+                    when (agentState) {
+                        "TRUE_EMERGENCY" -> R.color.emergency_red
+                        "ELEVATED_HR_WATCH" -> R.color.warning_amber
+                        "NON_EMERGENCY_WITHHELD" -> R.color.safe_green
+                        else -> R.color.cyan_accent
+                    }
+                )
+            )
+            if (reasoning.isNotBlank()) {
+                binding.tvAgentReasoningSummary.text = reasoning
+            }
+
+            // Update GPS readout
+            binding.tvCurrentGpsDisplay.text =
+                "Current GPS: ${"%.5f".format(lat)}, ${"%.5f".format(lon)} (${if (inSafeZone) "Inside Safe Zone" else "Outside: ${"%.0f".format(distance)}m"})"
             binding.tvCurrentGpsDisplay.setTextColor(
-                getColor(if (inSafeZone) R.color.safe_green else R.color.warning_amber)
+                ContextCompat.getColor(
+                    this@MainActivity,
+                    if (inSafeZone) R.color.safe_green else R.color.warning_amber
+                )
             )
         }
     }
@@ -89,7 +157,6 @@ class MainActivity : AppCompatActivity() {
         val missingPermissions = requiredPermissions.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
-
         if (missingPermissions.isNotEmpty()) {
             permissionLauncher.launch(missingPermissions.toTypedArray())
         }
@@ -103,16 +170,40 @@ class MainActivity : AppCompatActivity() {
         binding.etSafeLon.setText(prefs.safeLongitude.toString())
         binding.etSafeRadius.setText(prefs.safeRadiusMeters.toInt().toString())
         binding.etThreshold.setText(prefs.gforceThreshold.toString())
+        binding.etHrThreshold.setText(prefs.hrThresholdBpm.toInt().toString())
+
+        val fakeHr = prefs.fakeTestHrBpm.coerceIn(50, 180)
+        binding.seekFakeHr.progress = fakeHr - 50
+        updateFakeHrLabel(fakeHr)
+    }
+
+    private fun updateFakeHrLabel(bpm: Int) {
+        val hrThresh = binding.etHrThreshold.text.toString().toIntOrNull() ?: prefs.hrThresholdBpm.toInt()
+        val isHigh = bpm >= hrThresh
+        binding.tvFakeHrLabel.text = "Fake Test Heart Rate: $bpm BPM (${if (isHigh) "ELEVATED / CRITICAL" else "NORMAL"})"
+        binding.tvFakeHrLabel.setTextColor(
+            ContextCompat.getColor(this, if (isHigh) R.color.hr_rose else R.color.safe_green)
+        )
+    }
+
+    private fun updateConnectionChip(connected: Boolean) {
+        binding.chipConnection.text = if (connected) "CONNECTED" else "OFFLINE"
+        val color = ContextCompat.getColor(this, if (connected) R.color.safe_green else R.color.text_muted)
+        binding.chipConnection.setTextColor(color)
+        binding.chipConnection.chipStrokeColor = android.content.res.ColorStateList.valueOf(color)
     }
 
     private fun setupListeners() {
-        // Save Server Configuration
-        binding.btnSaveServer.setOnClickListener {
-            val ip = binding.etServerIp.text.toString().trim()
-            val port = binding.etServerPort.text.toString().toIntOrNull() ?: 8000
-            prefs.serverIp = ip
-            prefs.serverPort = port
-            Toast.makeText(this, "Server updated to $ip:$port", Toast.LENGTH_SHORT).show()
+        // Save & Test Server Connection
+        binding.btnSaveAndTest.setOnClickListener {
+            saveAllSettings()
+            testServerConnection()
+        }
+
+        // Sync Thresholds
+        binding.btnSyncThresholds.setOnClickListener {
+            saveAllSettings()
+            syncThresholdsToServer()
         }
 
         // Safe Zone Toggle
@@ -125,7 +216,7 @@ class MainActivity : AppCompatActivity() {
             ).show()
         }
 
-        // Set Safe Zone to current GPS fix
+        // Use Current GPS for Safe Zone
         binding.btnSetCurrentGps.setOnClickListener {
             acquireCurrentLocationForSafeZone()
         }
@@ -135,7 +226,30 @@ class MainActivity : AppCompatActivity() {
             toggleBackgroundService()
         }
 
-        // Test Emergency Simulation Buttons
+        // Fake Heart Rate SeekBar (50..180 BPM)
+        binding.seekFakeHr.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val bpm = 50 + progress
+                prefs.fakeTestHrBpm = bpm
+                updateFakeHrLabel(bpm)
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        binding.btnFakeHrNormal.setOnClickListener {
+            binding.seekFakeHr.progress = 72 - 50
+            prefs.fakeTestHrBpm = 72
+            updateFakeHrLabel(72)
+        }
+
+        binding.btnFakeHrHigh.setOnClickListener {
+            binding.seekFakeHr.progress = 150 - 50
+            prefs.fakeTestHrBpm = 150
+            updateFakeHrLabel(150)
+        }
+
+        // Test Mode Buttons
         binding.btnTestEmergency.setOnClickListener {
             triggerSimulatedFall(isInsideSafeZone = false)
         }
@@ -143,6 +257,77 @@ class MainActivity : AppCompatActivity() {
         binding.btnTestSafeFall.setOnClickListener {
             triggerSimulatedFall(isInsideSafeZone = true)
         }
+
+        binding.btnDirectSos.setOnClickListener {
+            triggerDirectSos()
+        }
+    }
+
+    private fun testServerConnection() {
+        val url = prefs.getHealthCheckUrl()
+        binding.tvConnectionDiag.text = "Testing connection to $url…"
+        binding.tvConnectionDiag.setTextColor(ContextCompat.getColor(this, R.color.warning_amber))
+
+        val req = Request.Builder().url(url).get().build()
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                runOnUiThread {
+                    updateConnectionChip(false)
+                    binding.tvConnectionDiag.text =
+                        "❌ Failed: ${e.message}. Ensure same Wi-Fi & port ${prefs.serverPort} open on openSUSE."
+                    binding.tvConnectionDiag.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.emergency_red))
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                val body = response.body?.string() ?: ""
+                runOnUiThread {
+                    if (response.isSuccessful) {
+                        val json = gson.fromJson(body, JsonObject::class.java)
+                        val scenario = json.get("active_hr_scenario")?.asString ?: "OK"
+                        updateConnectionChip(true)
+                        binding.tvConnectionDiag.text =
+                            "✅ Connected to openSUSE Host (${prefs.serverIp}:${prefs.serverPort}) • Dataset: $scenario"
+                        binding.tvConnectionDiag.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.safe_green))
+                        Toast.makeText(this@MainActivity, "Connected to openSUSE Host!", Toast.LENGTH_SHORT).show()
+                    } else {
+                        updateConnectionChip(false)
+                        binding.tvConnectionDiag.text = "⚠️ Server returned HTTP ${response.code}"
+                        binding.tvConnectionDiag.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.warning_amber))
+                    }
+                }
+            }
+        })
+    }
+
+    private fun syncThresholdsToServer() {
+        val url = prefs.getThresholdConfigUrl()
+        val payload = gson.toJson(mapOf(
+            "impact_threshold" to prefs.gforceThreshold,
+            "hr_threshold_bpm" to prefs.hrThresholdBpm
+        ))
+        val req = Request.Builder()
+            .url(url)
+            .post(payload.toRequestBody("application/json".toMediaType()))
+            .build()
+
+        httpClient.newCall(req).enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                runOnUiThread {
+                    Toast.makeText(this@MainActivity, "Saved locally (host unreachable: ${e.message})", Toast.LENGTH_SHORT).show()
+                }
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Thresholds synced: Motion ≥ ${prefs.gforceThreshold} m/s², HR ≥ ${prefs.hrThresholdBpm.toInt()} BPM",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        })
     }
 
     private fun acquireCurrentLocationForSafeZone() {
@@ -152,7 +337,6 @@ class MainActivity : AppCompatActivity() {
                 if (location != null) {
                     applySafeZoneLocation(location.latitude, location.longitude)
                 } else {
-                    // Try native LocationManager as fallback
                     val lm = getSystemService(Context.LOCATION_SERVICE) as? android.location.LocationManager
                     val netLoc = lm?.getLastKnownLocation(android.location.LocationManager.NETWORK_PROVIDER)
                         ?: lm?.getLastKnownLocation(android.location.LocationManager.GPS_PROVIDER)
@@ -173,16 +357,11 @@ class MainActivity : AppCompatActivity() {
         binding.etSafeLon.setText(lon.toString())
         prefs.safeLatitude = lat
         prefs.safeLongitude = lon
-        Toast.makeText(
-            this,
-            "Safe Zone updated to: ${"%.5f".format(lat)}, ${"%.5f".format(lon)}",
-            Toast.LENGTH_SHORT
-        ).show()
+        Toast.makeText(this, "Safe Zone updated: ${"%.5f".format(lat)}, ${"%.5f".format(lon)}", Toast.LENGTH_SHORT).show()
     }
 
     private fun toggleBackgroundService() {
         saveAllSettings()
-
         val serviceIntent = Intent(this, SensorMonitorService::class.java)
 
         if (!isServiceRunning) {
@@ -194,29 +373,30 @@ class MainActivity : AppCompatActivity() {
             }
             isServiceRunning = true
             binding.btnToggleService.text = getString(R.string.stop_service)
-            binding.btnToggleService.setBackgroundColor(getColor(R.color.surface_card))
-            binding.tvSystemStatus.text = "Status: ACTIVE (Monitoring G-Force & GPS)"
-            binding.tvSystemStatus.setTextColor(getColor(R.color.safe_green))
+            binding.btnToggleService.setBackgroundColor(ContextCompat.getColor(this, R.color.surface_card))
+            binding.tvSystemStatus.text = "Active — Streaming to ${prefs.serverIp}:${prefs.serverPort}"
+            binding.tvSystemStatus.setTextColor(ContextCompat.getColor(this, R.color.safe_green))
         } else {
             serviceIntent.action = SensorMonitorService.ACTION_STOP_SERVICE
             startService(serviceIntent)
             isServiceRunning = false
             binding.btnToggleService.text = getString(R.string.start_service)
-            binding.btnToggleService.setBackgroundColor(getColor(R.color.primary))
+            binding.btnToggleService.setBackgroundColor(ContextCompat.getColor(this, R.color.primary))
             binding.tvSystemStatus.text = "Status: Idle (Service Stopped)"
-            binding.tvSystemStatus.setTextColor(getColor(R.color.text_muted))
+            binding.tvSystemStatus.setTextColor(ContextCompat.getColor(this, R.color.text_muted))
+            updateConnectionChip(false)
         }
     }
 
     private fun triggerSimulatedFall(isInsideSafeZone: Boolean) {
         saveAllSettings()
+        val fakeHr = (50 + binding.seekFakeHr.progress).toFloat()
 
         val serviceIntent = Intent(this, SensorMonitorService::class.java).apply {
-            action = if (isInsideSafeZone) {
-                SensorMonitorService.ACTION_SIMULATE_SAFE_FALL
-            } else {
-                SensorMonitorService.ACTION_SIMULATE_FALL
-            }
+            action = SensorMonitorService.ACTION_SIMULATE_WITH_HR
+            putExtra(SensorMonitorService.EXTRA_FAKE_HR, fakeHr)
+            putExtra(SensorMonitorService.EXTRA_FORCE_SAFE_ZONE, isInsideSafeZone)
+            putExtra(SensorMonitorService.EXTRA_GFORCE, 31.5)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -227,14 +407,29 @@ class MainActivity : AppCompatActivity() {
 
         isServiceRunning = true
         binding.btnToggleService.text = getString(R.string.stop_service)
-        binding.tvSystemStatus.text = "Status: Emergency Event Dispatched"
+        binding.tvSystemStatus.text = "Sent Fall (31.5 m/s²) + Fake HR (${fakeHr.toInt()} BPM) to Reasoning Agent"
 
         Toast.makeText(
             this,
-            if (isInsideSafeZone) "Simulating Fall INSIDE Safe Zone (Withheld test)"
-            else "Simulating Hard Impact OUTSIDE Safe Zone (True Emergency test)",
+            "Dispatched Fall + ${fakeHr.toInt()} BPM to openSUSE Reasoning Agent",
             Toast.LENGTH_SHORT
         ).show()
+    }
+
+    private fun triggerDirectSos() {
+        saveAllSettings()
+        val fakeHr = (50 + binding.seekFakeHr.progress).toFloat()
+        val serviceIntent = Intent(this, SensorMonitorService::class.java).apply {
+            action = SensorMonitorService.ACTION_DIRECT_SOS
+            putExtra(SensorMonitorService.EXTRA_FAKE_HR, fakeHr)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(serviceIntent)
+        } else {
+            startService(serviceIntent)
+        }
+        isServiceRunning = true
+        binding.btnToggleService.text = getString(R.string.stop_service)
     }
 
     private fun saveAllSettings() {
@@ -245,6 +440,7 @@ class MainActivity : AppCompatActivity() {
         prefs.safeLongitude = binding.etSafeLon.text.toString().toDoubleOrNull() ?: PreferencesManager.DEFAULT_SAFE_LON
         prefs.safeRadiusMeters = binding.etSafeRadius.text.toString().toFloatOrNull() ?: PreferencesManager.DEFAULT_SAFE_RADIUS
         prefs.gforceThreshold = binding.etThreshold.text.toString().toFloatOrNull() ?: PreferencesManager.DEFAULT_GFORCE_THRESHOLD
+        prefs.hrThresholdBpm = binding.etHrThreshold.text.toString().toFloatOrNull() ?: PreferencesManager.DEFAULT_HR_THRESHOLD
     }
 
     override fun onResume() {

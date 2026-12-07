@@ -3,20 +3,17 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>AIoT Emergency Detection & Live Response Console</title>
-    
-    <!-- Google Fonts & Font Awesome Icons -->
+    <title>AIoT Multimodal Emergency &amp; Biometric Ops Console</title>
+
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-    
-    <!-- Chart.js & Leaflet.js with OpenStreetMap -->
+
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
     <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
-    
-    <!-- Custom CSS -->
+
     <link rel="stylesheet" href="/static/css/style.css">
 </head>
 <body class="dark-theme">
@@ -25,36 +22,74 @@
     <header class="app-header">
         <div class="header-left">
             <div class="logo-icon">
-                <i class="fa-solid fa-shield-heart"></i>
+                <i class="fa-solid fa-heart-pulse"></i>
             </div>
             <div>
-                <h1>AIoT EMERGENCY RESPONSE CONSOLE</h1>
-                <p class="subtitle">openSUSE Linux Host &bull; Local 100% Private Wi-Fi Monitoring</p>
+                <h1>AIoT MULTIMODAL EMERGENCY CONSOLE</h1>
+                <p class="subtitle">Real-Time Motion + HR-IMU Dataset Fusion &bull; 100% Local openSUSE Host</p>
             </div>
         </div>
 
         <div class="header-right">
-            <div class="status-indicator-badge" id="hostStatusBadge">
-                <span class="status-dot green"></span>
-                <span>HOST ACTIVE</span>
-            </div>
+            <!-- Prominent Server LAN IP Badge for easy Android setup -->
+            <button class="server-ip-pill" id="btnCopyIp" title="Click to copy Server IP ({{ all_server_ips }})">
+                <i class="fa-solid fa-network-wired"></i>
+                <span>SERVER IP: <strong id="serverIpValue">{{ server_ip }}</strong>:{{ server_port }}</span>
+                <i class="fa-regular fa-copy copy-icon"></i>
+            </button>
+
             <div class="status-indicator-badge" id="androidStatusBadge">
                 <span class="status-dot grey" id="androidDot"></span>
-                <span id="androidStatusText">ANDROID CLIENT: DISCONNECTED</span>
+                <span id="androidStatusText">ANDROID: WAITING</span>
             </div>
+
             <div class="status-indicator-badge emergency-state-badge" id="emergencyBadge">
-                <span id="emergencyStateText">STATE: MONITORING</span>
+                <span id="emergencyStateText">AGENT: MONITORING</span>
             </div>
         </div>
     </header>
 
+    <!-- Multimodal Fusion Pipeline Strip -->
+    <section class="fusion-strip">
+        <div class="fusion-node" id="nodeMotion">
+            <span class="fusion-label"><i class="fa-solid fa-person-falling"></i> MOTION</span>
+            <span class="fusion-val" id="fusionMotionVal">9.8 m/s²</span>
+            <span class="fusion-sub" id="fusionMotionStatus">BELOW THRESHOLD</span>
+        </div>
+        <div class="fusion-operator">+</div>
+        <div class="fusion-node" id="nodeHr">
+            <span class="fusion-label"><i class="fa-solid fa-heart-pulse"></i> HEART RATE</span>
+            <span class="fusion-val" id="fusionHrVal">-- BPM</span>
+            <span class="fusion-sub" id="fusionHrStatus">BASELINE</span>
+        </div>
+        <div class="fusion-operator">+</div>
+        <div class="fusion-node" id="nodeZone">
+            <span class="fusion-label"><i class="fa-solid fa-location-dot"></i> GEOFENCE</span>
+            <span class="fusion-val" id="fusionZoneVal">UNKNOWN</span>
+            <span class="fusion-sub" id="fusionZoneSub">SAFE ZONE CHECK</span>
+        </div>
+        <div class="fusion-operator"><i class="fa-solid fa-arrow-right"></i></div>
+        <div class="fusion-node fusion-result" id="nodeAgent">
+            <span class="fusion-label"><i class="fa-solid fa-brain"></i> REASONING AGENT</span>
+            <span class="fusion-val" id="fusionAgentVal">MONITORING</span>
+            <span class="fusion-sub" id="fusionAgentSub">Requires Motion &amp; HR Sync</span>
+        </div>
+
+        <!-- Inline Live Threshold Controls -->
+        <div class="threshold-mini-bar">
+            <label>Motion ≥ <input type="number" id="inputMotionThresh" value="{{ impact_threshold }}" step="0.5" min="12" max="60"> m/s²</label>
+            <label>HR ≥ <input type="number" id="inputHrThresh" value="{{ hr_threshold_bpm }}" step="1" min="80" max="200"> BPM</label>
+            <button class="btn-sm btn-accent" id="btnApplyThresholds">Apply</button>
+        </div>
+    </section>
+
     <!-- Main Dashboard Grid -->
     <main class="dashboard-grid">
 
-        <!-- Column 1: Live Sensors & Geofence Context -->
+        <!-- Card 1: Real-Time Accelerometer Telemetry -->
         <section class="card sensor-card">
             <div class="card-header">
-                <h2><i class="fa-solid fa-wave-square"></i> Live Accelerometer Telemetry</h2>
+                <h2><i class="fa-solid fa-wave-square"></i> Real-Time Motion Telemetry</h2>
                 <div class="chip-gforce" id="chipGForce">9.8 m/s²</div>
             </div>
             <div class="chart-container">
@@ -80,15 +115,115 @@
             </div>
         </section>
 
-        <!-- Column 2: OpenStreetMap GPS Geofence & Safe Zone -->
+        <!-- Card 2: Heart Rate Monitor & HR-IMU Dataset Stream -->
+        <section class="card hr-card" id="hrMonitorCard">
+            <div class="card-header">
+                <h2><i class="fa-solid fa-heart-pulse hr-pulse-icon" id="hrPulseIcon"></i> Heart Rate Monitor &amp; HR-IMU Dataset</h2>
+                <div class="chip-hr" id="chipHrBpm">-- BPM</div>
+            </div>
+
+            <div class="hr-hero-row">
+                <div class="hr-bpm-display">
+                    <span class="hr-big-num" id="hrBigBpm">--</span>
+                    <div class="hr-unit-col">
+                        <span class="hr-unit">BPM</span>
+                        <span class="hr-delta" id="hrDelta">Δ +0.0</span>
+                    </div>
+                </div>
+                <div class="hr-metrics-mini">
+                    <div class="hr-stat">
+                        <span class="readout-label">RR Interval</span>
+                        <span class="hr-stat-val" id="hrRrInterval">-- ms</span>
+                    </div>
+                    <div class="hr-stat">
+                        <span class="readout-label">HRV (RMSSD)</span>
+                        <span class="hr-stat-val" id="hrvRmssd">-- ms</span>
+                    </div>
+                    <div class="hr-stat">
+                        <span class="readout-label">Source</span>
+                        <span class="hr-stat-val" id="hrSourceLabel">DATASET</span>
+                    </div>
+                </div>
+            </div>
+
+            <div class="chart-container hr-chart-container">
+                <canvas id="heartRateChart"></canvas>
+            </div>
+
+            <!-- HR-IMU Dataset Scenario Selector -->
+            <div class="dataset-control-bar">
+                <div class="dataset-select-group">
+                    <label for="datasetScenarioSelect"><i class="fa-solid fa-database"></i> Dataset Profile:</label>
+                    <select id="datasetScenarioSelect">
+                        {% for s in scenarios %}
+                        <option value="{{ s.scenario }}" {% if s.scenario == active_scenario %}selected{% endif %}>
+                            {{ s.scenario }} ({{ s.min_bpm|int }}–{{ s.max_bpm|int }} BPM)
+                        </option>
+                        {% endfor %}
+                    </select>
+                </div>
+                <div class="dataset-meta">
+                    <span id="datasetActivityLabel">Sitting Quietly</span>
+                    <button class="btn-sm btn-outline" id="btnToggleDatasetPlay"><i class="fa-solid fa-pause"></i> Pause</button>
+                </div>
+            </div>
+        </section>
+
+        <!-- Card 3: Live 2-Way WebRTC Video/Audio Response -->
+        <section class="card webrtc-card" id="webrtcCallCard">
+            <div class="card-header call-header">
+                <h2><i class="fa-solid fa-video"></i> Live 2-Way Audio/Video Response</h2>
+                <span class="live-pill" id="livePill"><i class="fa-solid fa-circle"></i> WEBRTC READY</span>
+            </div>
+
+            <div class="video-container" id="videoContainer">
+                <video id="remoteVideo" autoplay playsinline muted></video>
+
+                <div class="video-overlay-hud" id="videoHud">
+                    <div class="hud-item"><i class="fa-solid fa-triangle-exclamation"></i> LIVE EMERGENCY STREAM</div>
+                    <div class="hud-item" id="hudGForce">Impact: -- m/s²</div>
+                    <div class="hud-item" id="hudHr">Heart Rate: -- BPM</div>
+                    <div class="hud-item" id="hudLocation">GPS: --, --</div>
+                </div>
+
+                <div class="stream-status-overlay" id="streamStatusOverlay">
+                    <div class="status-icon-wrapper" id="statusIconWrapper">
+                        <i class="fa-solid fa-video-slash" id="statusIcon"></i>
+                    </div>
+                    <h3 id="statusTitle">Live Camera Stream Standby</h3>
+                    <p id="statusDesc">Activates automatically when the Reasoning Agent detects synchronized High Motion + High Heart Rate.</p>
+                    <div class="stream-action-row">
+                        <button class="btn-sm btn-outline" id="btnRequestStream">
+                            <i class="fa-solid fa-rotate"></i> Request Live Camera Feed
+                        </button>
+                    </div>
+                </div>
+            </div>
+
+            <div class="admin-controls-bar">
+                <button class="control-btn" id="btnSwitchCamera" title="Switch Rear/Front Camera">
+                    <i class="fa-solid fa-camera-rotate"></i> Switch Cam
+                </button>
+                <button class="control-btn" id="btnToggleFlashlight" title="Toggle Android Flashlight">
+                    <i class="fa-solid fa-bolt"></i> Flashlight
+                </button>
+                <button class="control-btn" id="btnToggleAudio" title="Mute/Unmute Audio">
+                    <i class="fa-solid fa-volume-high"></i> <span id="audioBtnText">Unmute</span>
+                </button>
+                <button class="control-btn btn-danger" id="btnCancelEmergency" title="Dismiss Alert and End Call">
+                    <i class="fa-solid fa-phone-slash"></i> End Alert
+                </button>
+            </div>
+        </section>
+
+        <!-- Card 4: OpenStreetMap GPS Geofence & Safe Zone -->
         <section class="card map-card">
             <div class="card-header">
                 <h2><i class="fa-solid fa-map-location-dot"></i> GPS Geofence (OpenStreetMap)</h2>
                 <div class="zone-badge safe" id="zoneBadge">ZONE: UNKNOWN</div>
             </div>
-            <div id="mapContainer" style="position:relative; height:240px;">
+            <div id="mapContainer" style="position:relative; height:280px;">
                 <div id="map" style="height:100%; width:100%;"></div>
-                <!-- Offline Fallback GPS Radar in case internet is restricted -->
                 <div id="offlineRadar" class="offline-radar" style="display:none;">
                     <div class="radar-circle ring-outer"></div>
                     <div class="radar-circle ring-mid"></div>
@@ -102,68 +237,18 @@
             </div>
             <div class="geofence-controls">
                 <div class="geofence-info">
-                    <span>GPS: <strong id="currentGpsCoords">Awaiting Device GPS Fix…</strong></span>
-                    <span>Safe Zone: <strong id="safeZoneDisplay">{{ safe_lat }}, {{ safe_lon }}</strong> (Radius: <span id="radiusDisplay">{{ safe_radius }}</span>m) &bull; <span id="distanceDisplay">Distance: -- m</span></span>
+                    <span>Device GPS: <strong id="currentGpsCoords">Awaiting Device GPS Fix…</strong></span>
+                    <span>Safe Zone: <strong id="safeZoneDisplay">{{ safe_lat }}, {{ safe_lon }}</strong> (r=<span id="radiusDisplay">{{ safe_radius|int }}</span>m) &bull; <span id="distanceDisplay">Distance: -- m</span></span>
                 </div>
-                <button class="btn-sm btn-outline" id="btnUpdateSafeZone"><i class="fa-solid fa-crosshairs"></i> Set Safe Zone to Device GPS</button>
+                <button class="btn-sm btn-outline" id="btnUpdateSafeZone"><i class="fa-solid fa-crosshairs"></i> Set Safe Zone Here</button>
             </div>
         </section>
 
-        <!-- Live WebRTC Call Window (Real Camera Stream, No Static Placeholders) -->
-        <section class="card webrtc-card" id="webrtcCallCard">
-            <div class="card-header call-header">
-                <h2><i class="fa-solid fa-video"></i> Live 2-Way Audio/Video Response</h2>
-                <span class="live-pill" id="livePill"><i class="fa-solid fa-circle"></i> WEBRTC READY</span>
-            </div>
-
-            <div class="video-container" id="videoContainer">
-                <!-- Real HTML5 Video element for Android Camera Feed -->
-                <video id="remoteVideo" autoplay playsinline muted></video>
-                
-                <!-- HUD overlay on top of active video -->
-                <div class="video-overlay-hud" id="videoHud">
-                    <div class="hud-item"><i class="fa-solid fa-triangle-exclamation"></i> LIVE EMERGENCY STREAM</div>
-                    <div class="hud-item" id="hudGForce">Impact: 28.5 m/s²</div>
-                    <div class="hud-item" id="hudLocation">GPS: 37.7749, -122.4194</div>
-                </div>
-
-                <!-- Dynamic Real-Time Status Banner (Replaces static mockup) -->
-                <div class="stream-status-overlay" id="streamStatusOverlay">
-                    <div class="status-icon-wrapper" id="statusIconWrapper">
-                        <i class="fa-solid fa-video-slash" id="statusIcon"></i>
-                    </div>
-                    <h3 id="statusTitle">Live Camera Stream Standby</h3>
-                    <p id="statusDesc">Awaiting emergency event or manual trigger to start real-time camera feed.</p>
-                    <div class="stream-action-row">
-                        <button class="btn-sm btn-outline" id="btnRequestStream">
-                            <i class="fa-solid fa-rotate"></i> Request Live Camera Feed
-                        </button>
-                    </div>
-                </div>
-            </div>
-
-            <!-- Admin Remote Controls for Android Client -->
-            <div class="admin-controls-bar">
-                <button class="control-btn" id="btnSwitchCamera" title="Switch between Rear and Front Camera">
-                    <i class="fa-solid fa-camera-rotate"></i> Switch Camera
-                </button>
-                <button class="control-btn" id="btnToggleFlashlight" title="Toggle Android Device Flashlight">
-                    <i class="fa-solid fa-bolt"></i> Toggle Flashlight
-                </button>
-                <button class="control-btn" id="btnToggleAudio" title="Mute/Unmute Video Audio">
-                    <i class="fa-solid fa-volume-high"></i> <span id="audioBtnText">Unmute Audio</span>
-                </button>
-                <button class="control-btn btn-danger" id="btnCancelEmergency" title="Dismiss Alert and Close Call">
-                    <i class="fa-solid fa-phone-slash"></i> End Emergency
-                </button>
-            </div>
-        </section>
-
-        <!-- Column 3: AI Decision Log & Audit Trail -->
-        <section class="card decisions-card">
+        <!-- Card 5 (Full Width): AI Reasoning Agent Decision Log -->
+        <section class="card decisions-card full-span">
             <div class="card-header">
-                <h2><i class="fa-solid fa-brain"></i> AI Decision Agent Audit Log</h2>
-                <button class="btn-sm btn-outline" id="btnClearLog"><i class="fa-solid fa-eraser"></i> Clear UI</button>
+                <h2><i class="fa-solid fa-brain"></i> Multimodal AI Reasoning Agent Audit Log</h2>
+                <button class="btn-sm btn-outline" id="btnClearLog"><i class="fa-solid fa-eraser"></i> Clear View</button>
             </div>
             <div class="decision-table-wrapper">
                 <table class="decision-table">
@@ -172,13 +257,13 @@
                             <th>Time</th>
                             <th>State</th>
                             <th>Confidence</th>
-                            <th>Peak G</th>
+                            <th>Motion (G)</th>
+                            <th>Heart Rate</th>
                             <th>Safe Zone</th>
-                            <th>Action & Reasoning</th>
+                            <th>Action &amp; Multimodal Reasoning</th>
                         </tr>
                     </thead>
                     <tbody id="decisionTableBody">
-                        <!-- Populated dynamically via WebSocket and API -->
                     </tbody>
                 </table>
             </div>
@@ -188,16 +273,19 @@
 
     <!-- Bottom Simulation Control Bar -->
     <footer class="simulation-bar">
-        <div class="sim-title"><i class="fa-solid fa-flask"></i> Emergency Test & Simulation Suite:</div>
+        <div class="sim-title"><i class="fa-solid fa-flask"></i> Test &amp; Multimodal Sync Suite:</div>
         <div class="sim-actions">
-            <button class="btn btn-emergency" id="simFallSpike">
-                <i class="fa-solid fa-person-falling-burst"></i> Simulate Hard Fall (>25 m/s²) Outside Safe Zone
+            <button class="btn btn-emergency" id="simSyncedEmergency">
+                <i class="fa-solid fa-heart-circle-exclamation"></i> Synced Fall (32 m/s²) + High HR (148 BPM)
+            </button>
+            <button class="btn btn-warning" id="simMotionOnlyFalseAlarm">
+                <i class="fa-solid fa-person-falling"></i> Motion Only (30 m/s²) + Normal HR (74 BPM)
             </button>
             <button class="btn btn-safe" id="simSafeFall">
-                <i class="fa-solid fa-shield-halved"></i> Simulate Fall Inside Safe Zone (Withheld)
+                <i class="fa-solid fa-shield-halved"></i> Safe Zone Fall + High HR (Withheld)
             </button>
             <button class="btn btn-secondary" id="simNormalWalk">
-                <i class="fa-solid fa-person-walking"></i> Simulate Normal Walking
+                <i class="fa-solid fa-person-walking"></i> Normal Walk (11 m/s², 84 BPM)
             </button>
             <button class="btn btn-outline" id="btnMuteSiren">
                 <i class="fa-solid fa-volume-xmark"></i> Mute Host Siren
@@ -205,7 +293,6 @@
         </div>
     </footer>
 
-    <!-- Custom JS -->
     <script src="/static/js/app.js"></script>
 </body>
 </html>

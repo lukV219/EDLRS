@@ -85,11 +85,13 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
 
     private fun displayIntentTelemetry() {
         val peakGForce = intent.getDoubleExtra("PEAK_GFORCE", 25.0)
+        val heartRateBpm = intent.getFloatExtra("HEART_RATE_BPM", 0f)
         val lat = intent.getDoubleExtra("LATITUDE", 0.0)
         val lon = intent.getDoubleExtra("LONGITUDE", 0.0)
         val inSafeZone = intent.getBooleanExtra("IN_SAFE_ZONE", false)
 
         binding.tvHudGForce.text = "Peak Impact: ${"%.1f".format(peakGForce)} m/s²"
+        binding.tvHudHeartRate.text = if (heartRateBpm > 0f) "Heart Rate: ${"%.0f".format(heartRateBpm)} BPM" else "Heart Rate: Synced"
         binding.tvHudGps.text = if (lat != 0.0 && lon != 0.0) "GPS: ${"%.5f".format(lat)}, ${"%.5f".format(lon)}" else "GPS: Acquiring fix…"
         binding.tvHudSafeZone.text = if (inSafeZone) "Zone: INSIDE SAFE ZONE" else "Zone: OUTSIDE SAFE ZONE"
         binding.tvHudSafeZone.setTextColor(

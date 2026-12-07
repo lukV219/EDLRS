@@ -3,11 +3,12 @@ package com.aiot.emergency.sensor
 import com.google.gson.annotations.SerializedName
 
 /**
- * Data model for live sensor telemetry and emergency event reporting to the openSUSE server.
+ * Data model for multimodal live telemetry (Motion + Heart Rate + GPS)
+ * transmitted to the openSUSE host reasoning agent.
  */
 data class TelemetryData(
     @SerializedName("type")
-    val type: String = "TELEMETRY", // "TELEMETRY", "FALL_TRIGGER", "MANUAL_TRIGGER", "CANCEL_ALERT"
+    val type: String = "TELEMETRY", // "TELEMETRY", "FALL_TRIGGER", "MANUAL_SOS", "CANCEL_ALERT"
 
     @SerializedName("timestamp")
     val timestamp: Long = System.currentTimeMillis(),
@@ -15,7 +16,7 @@ data class TelemetryData(
     @SerializedName("device_id")
     val deviceId: String = "android_client_01",
 
-    // Accelerometer Readings
+    // Accelerometer Readings (Real-Time Motion)
     @SerializedName("g_force")
     val gForce: Double = 9.8,
 
@@ -27,6 +28,16 @@ data class TelemetryData(
 
     @SerializedName("accel_z")
     val accelZ: Float = 9.8f,
+
+    // Heart Rate Biometrics (Synced from Host HR-IMU Dataset or Test Mode Fake HR)
+    @SerializedName("heart_rate_bpm")
+    val heartRateBpm: Float = 0f,
+
+    @SerializedName("hrv_rmssd_ms")
+    val hrvRmssdMs: Float = 32f,
+
+    @SerializedName("hr_source")
+    val hrSource: String = "DATASET_SYNC", // "DATASET_SYNC" or "FAKE_TEST_HR"
 
     // GPS Location
     @SerializedName("latitude")
@@ -51,9 +62,9 @@ data class TelemetryData(
     @SerializedName("safe_zone_enabled")
     val safeZoneEnabled: Boolean = true,
 
-    // Optional Event Metadata
+    // Event Metadata
     @SerializedName("trigger_source")
-    val triggerSource: String = "AUTO_SENSOR", // "AUTO_SENSOR" or "MANUAL_BUTTON"
+    val triggerSource: String = "AUTO_SENSOR", // "AUTO_SENSOR" or "MANUAL_TEST"
 
     @SerializedName("notes")
     val notes: String = ""

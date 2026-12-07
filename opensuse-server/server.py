@@ -1,11 +1,17 @@
 """
 server.py - FastAPI Host Server for AIoT Emergency Detection & Live Response System.
-Runs on openSUSE Linux: handles WebSockets, WebRTC signaling, AI decision agent, and SQLite logging.
+Runs on openSUSE Linux: handles WebSockets, WebRTC signaling, Multimodal AI Decision Agent
+(Motion + HR-IMU Dataset + GPS), LAN IP discovery, and SQLite logging.
 """
 
+import asyncio
 import json
 import logging
+import os
+import socket
+from contextlib import asynccontextmanager
 from typing import Dict, List, Set, Optional
+
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -14,17 +20,134 @@ from pydantic import BaseModel
 
 from database import init_db, log_telemetry, get_recent_decisions, get_recent_telemetry
 from decision_agent import EmergencyDecisionAgent
+from heart_rate_dataset import HeartRateDatasetEngine
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("AIoT_Server")
 
-app = FastAPI(title="AIoT Emergency Response Host Server")
+SERVER_PORT = int(os.environ.get("AIOT_PORT", "8000"))
+
+
+def get_local_lan_ips() -> List[str]:
+    """Discovers non-loopback IPv4 addresses on the local Wi-Fi / LAN."""
+    import subprocess
+    import re
+    ips: List[str] = []
+
+    # Method 1: Parse Linux global scope IPv4 interfaces (works on any subnet: 192.168/10/172)
+    try:
+        out = subprocess.check_output(["ip", "-4", "-o", "addr", "show", "scope", "global"], text=True, timeout=2)
+        for match in re.findall(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", out):
+            if not match.startswith("127.") and match not in ips:
+                ips.append(match)
+    except Exception:
+        pass
+
+    # Method 2: UDP route probe (no packets sent over wire)
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("10.255.255.255", 1))
+        primary_ip = s.getsockname()[0]
+        s.close()
+        if primary_ip and not primary_ip.startswith("127.") and primary_ip not in ips:
+            ips.insert(0, primary_ip)
+    except Exception:
+        pass
+
+    # Method 3: Hostname resolution fallback
+    try:
+        hostname = socket.gethostname()
+        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+            addr = info[4][0]
+            if addr and not addr.startswith("127.") and addr not in ips:
+                ips.append(addr)
+    except Exception:
+        pass
+
+    if not ips:
+        ips.append("127.0.0.1")
+    return ips
+
 
 # Initialize SQLite database
 init_db()
 
+# Initialize HR-IMU Dataset Engine & Multimodal Reasoning Agent
+hr_dataset = HeartRateDatasetEngine()
+agent = EmergencyDecisionAgent(
+    impact_threshold=25.0,
+    hr_threshold_bpm=115.0,
+    sync_window_sec=8.0,
+    safe_lat=37.7749,
+    safe_lon=-122.4194,
+    safe_radius_meters=100.0,
+    enable_safe_zone=True,
+)
+
+# Active WebSocket connections
+dashboard_sockets: Set[WebSocket] = set()
+android_telemetry_sockets: Set[WebSocket] = set()
+android_signaling_sockets: Set[WebSocket] = set()
+dashboard_signaling_sockets: Set[WebSocket] = set()
+
+# Latest cached system state
+latest_telemetry: Dict = {}
+latest_decision: Dict = {}
+latest_webrtc_offer: Optional[str] = None
+last_android_packet_time: float = 0.0
+
+
+async def hr_dataset_heartbeat_loop():
+    """
+    Streams Heart Rate dataset updates to the Web Dashboard every 1.0s when no
+    high-rate Android telemetry has arrived in the last 1.2s, keeping the
+    Heart Rate Monitor graph alive and responsive.
+    """
+    import time
+    while True:
+        await asyncio.sleep(1.0)
+        try:
+            now = time.time()
+            # If Android is actively streaming at 4Hz, /ws/telemetry handles broadcasts
+            if (now - last_android_packet_time) > 1.2 and dashboard_sockets:
+                hr_sample = hr_dataset.get_current_sample(advance_if_due=True)
+                await broadcast_to_dashboards({
+                    "type": "HR_DATASET_TICK",
+                    "hr_sample": hr_sample,
+                    "android_connected": len(android_telemetry_sockets) > 0,
+                    "thresholds": {
+                        "impact_threshold": agent.impact_threshold,
+                        "hr_threshold_bpm": agent.hr_threshold_bpm,
+                    },
+                })
+        except Exception as e:
+            logger.debug(f"HR heartbeat tick error: {e}")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    lan_ips = get_local_lan_ips()
+    primary_ip = lan_ips[0]
+    banner = (
+        "\n" + "=" * 68 + "\n"
+        "  AIoT EMERGENCY DETECTION & MULTIMODAL RESPONSE SERVER READY\n"
+        + "=" * 68 + "\n"
+        f"  Admin Web Dashboard (Local) : http://localhost:{SERVER_PORT}\n"
+        f"  Server LAN IP (Enter in App): {primary_ip}\n"
+        f"  Server Port                 : {SERVER_PORT}\n"
+        f"  All Detected LAN IPs        : {', '.join(lan_ips)}\n"
+        f"  HR Dataset Loaded           : {len(hr_dataset.scenarios)} scenarios\n"
+        + "=" * 68 + "\n"
+    )
+    print(banner, flush=True)
+    task = asyncio.create_task(hr_dataset_heartbeat_loop())
+    yield
+    task.cancel()
+
+
+app = FastAPI(title="AIoT Emergency Response Host Server", lifespan=lifespan)
+
 # Mount static and template directories
-import os
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
 TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
@@ -35,24 +158,8 @@ os.makedirs(TEMPLATES_DIR, exist_ok=True)
 app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 templates = Jinja2Templates(directory=TEMPLATES_DIR)
 
-# Initialize AI Decision Agent with default Safe Zone (Campus/Home)
-agent = EmergencyDecisionAgent(
-    impact_threshold=25.0,
-    safe_lat=37.7749,
-    safe_lon=-122.4194,
-    safe_radius_meters=100.0,
-    enable_safe_zone=True
-)
 
-# Active WebSocket connections
-dashboard_sockets: Set[WebSocket] = set()
-android_signaling_sockets: Set[WebSocket] = set()
-dashboard_signaling_sockets: Set[WebSocket] = set()
-
-# Latest cached system state
-latest_telemetry: Dict = {}
-latest_decision: Dict = {}
-latest_webrtc_offer: Optional[str] = None
+# ----------------- Pydantic Models -----------------
 
 class SafeZoneConfig(BaseModel):
     latitude: float
@@ -60,36 +167,120 @@ class SafeZoneConfig(BaseModel):
     radius_meters: float
     enabled: bool
 
+
+class ThresholdConfig(BaseModel):
+    impact_threshold: float
+    hr_threshold_bpm: float
+
+
+class DatasetScenarioRequest(BaseModel):
+    scenario: str
+    is_playing: Optional[bool] = True
+
+
 class RemoteCommand(BaseModel):
-    action: str  # "SWITCH_CAMERA", "TOGGLE_FLASH", "CANCEL_EMERGENCY"
+    action: str
+
+
+class SimulationRequest(BaseModel):
+    type: str = "FALL_TRIGGER"
+    g_force: float = 32.4
+    heart_rate_bpm: float = 148.0
+    hrv_rmssd_ms: float = 11.5
+    accel_x: float = 18.2
+    accel_y: float = 12.1
+    accel_z: float = 23.8
+    latitude: float = 37.7850
+    longitude: float = -122.4050
+    in_safe_zone: bool = False
+    trigger_source: str = "MANUAL_TEST"
+
+
+# ----------------- HTTP Routes -----------------
 
 @app.get("/favicon.ico", include_in_schema=False)
 async def favicon():
     return Response(status_code=204)
 
+
 @app.get("/", response_class=HTMLResponse)
 async def serve_dashboard(request: Request):
-    """Serves the Admin Web Dashboard UI."""
+    """Serves the Admin Web Dashboard UI with detected openSUSE LAN IP."""
+    lan_ips = get_local_lan_ips()
     return templates.TemplateResponse(
         request=request,
         name="index.html",
         context={
+            "server_ip": lan_ips[0],
+            "all_server_ips": ", ".join(lan_ips),
+            "server_port": SERVER_PORT,
             "safe_lat": agent.safe_lat,
             "safe_lon": agent.safe_lon,
             "safe_radius": agent.safe_radius_meters,
-            "safe_zone_enabled": agent.enable_safe_zone
-        }
+            "safe_zone_enabled": agent.enable_safe_zone,
+            "impact_threshold": agent.impact_threshold,
+            "hr_threshold_bpm": agent.hr_threshold_bpm,
+            "scenarios": hr_dataset.list_scenarios(),
+            "active_scenario": hr_dataset.active_scenario,
+        },
     )
+
+
+@app.get("/api/health")
+async def health_check():
+    """Used by the Android client 'Test Connection' button to verify connectivity."""
+    lan_ips = get_local_lan_ips()
+    return {
+        "status": "ok",
+        "server_ip": lan_ips[0],
+        "all_ips": lan_ips,
+        "port": SERVER_PORT,
+        "active_hr_scenario": hr_dataset.active_scenario,
+        "impact_threshold": agent.impact_threshold,
+        "hr_threshold_bpm": agent.hr_threshold_bpm,
+    }
+
 
 @app.get("/api/decisions")
 async def get_decisions():
     """Retrieve recent AI agent decisions from SQLite."""
     return JSONResponse(get_recent_decisions(limit=50))
 
+
 @app.get("/api/telemetry")
 async def get_telemetry():
     """Retrieve recent sensor telemetry from SQLite."""
     return JSONResponse(get_recent_telemetry(limit=60))
+
+
+@app.get("/api/dataset/scenarios")
+async def get_dataset_scenarios():
+    """List available Heart Rate + IMU dataset scenarios."""
+    return {
+        "active_scenario": hr_dataset.active_scenario,
+        "is_playing": hr_dataset.is_playing,
+        "scenarios": hr_dataset.list_scenarios(),
+    }
+
+
+@app.post("/api/dataset/scenario")
+async def set_dataset_scenario(req: DatasetScenarioRequest):
+    """Switch the live Heart Rate dataset stream scenario."""
+    ok = hr_dataset.set_scenario(req.scenario)
+    if req.is_playing is not None:
+        hr_dataset.is_playing = req.is_playing
+    if not ok:
+        return JSONResponse({"status": "error", "message": f"Unknown scenario: {req.scenario}"}, status_code=400)
+
+    sample = hr_dataset.get_current_sample(advance_if_due=False)
+    await broadcast_to_dashboards({
+        "type": "HR_DATASET_TICK",
+        "hr_sample": sample,
+        "android_connected": len(android_telemetry_sockets) > 0,
+    })
+    logger.info(f"HR Dataset scenario switched to: {req.scenario} (HR ~ {sample['hr_bpm']} BPM)")
+    return {"status": "ok", "active_scenario": req.scenario, "sample": sample}
+
 
 @app.post("/api/config/safezone")
 async def update_safe_zone(config: SafeZoneConfig):
@@ -99,16 +290,66 @@ async def update_safe_zone(config: SafeZoneConfig):
     agent.safe_radius_meters = config.radius_meters
     agent.enable_safe_zone = config.enabled
     logger.info(f"Safe zone updated: {config.latitude}, {config.longitude} (r={config.radius_meters}m, enabled={config.enabled})")
-    
-    # Broadcast configuration update to connected dashboards
+
     await broadcast_to_dashboards({
         "type": "CONFIG_UPDATE",
         "safe_lat": agent.safe_lat,
         "safe_lon": agent.safe_lon,
         "safe_radius": agent.safe_radius_meters,
-        "safe_zone_enabled": agent.enable_safe_zone
+        "safe_zone_enabled": agent.enable_safe_zone,
     })
     return {"status": "success", "message": "Safe Zone configuration updated."}
+
+
+@app.post("/api/config/thresholds")
+async def update_thresholds(cfg: ThresholdConfig):
+    """Update motion impact and heart-rate thresholds dynamically."""
+    agent.impact_threshold = cfg.impact_threshold
+    agent.hr_threshold_bpm = cfg.hr_threshold_bpm
+    logger.info(f"Agent thresholds updated: Motion >= {cfg.impact_threshold} m/s², HR >= {cfg.hr_threshold_bpm} BPM")
+    await broadcast_to_dashboards({
+        "type": "THRESHOLD_UPDATE",
+        "impact_threshold": agent.impact_threshold,
+        "hr_threshold_bpm": agent.hr_threshold_bpm,
+    })
+    return {"status": "success", "impact_threshold": agent.impact_threshold, "hr_threshold_bpm": agent.hr_threshold_bpm}
+
+
+@app.post("/api/simulate")
+async def run_server_simulation(sim: SimulationRequest):
+    """Executes a multimodal simulation directly through the AI Reasoning Agent."""
+    global latest_telemetry, latest_decision
+    data = sim.model_dump()
+    data["device_id"] = "dashboard_sim"
+    data["hr_source"] = "SIMULATION_MODE"
+
+    log_telemetry(data)
+    decision = agent.evaluate(data)
+    latest_telemetry = data
+    latest_decision = decision
+
+    await broadcast_to_dashboards({
+        "type": "LIVE_TELEMETRY",
+        "telemetry": data,
+        "decision": decision,
+        "hr_sample": {
+            "scenario": "SIMULATION",
+            "hr_bpm": data["heart_rate_bpm"],
+            "rr_interval_ms": round(60000.0 / max(40.0, data["heart_rate_bpm"]), 1),
+            "hrv_rmssd_ms": data["hrv_rmssd_ms"],
+            "baseline_bpm": hr_dataset.baseline_bpm,
+            "bpm_delta": round(data["heart_rate_bpm"] - hr_dataset.baseline_bpm, 1),
+            "activity_label": "Simulated Biometric Spike" if data["heart_rate_bpm"] >= agent.hr_threshold_bpm else "Simulated Normal HR",
+            "hr_source": "SIMULATION_MODE",
+        },
+    })
+
+    # If simulation triggered TRUE_EMERGENCY and a real phone is connected, optionally alert
+    if decision.get("should_wake_android"):
+        await notify_android_wakeup(decision)
+
+    return {"status": "ok", "decision": decision}
+
 
 @app.post("/api/command")
 async def send_command(cmd: RemoteCommand):
@@ -124,68 +365,130 @@ async def send_command(cmd: RemoteCommand):
     logger.info(f"Dispatched command '{cmd.action}' to {sent_count} Android clients.")
     return {"status": "dispatched", "recipients": sent_count, "command": cmd.action}
 
+
+async def notify_android_wakeup(decision: Dict):
+    """Instructs connected Android clients on /ws/telemetry to wake up EmergencyActivity."""
+    payload = json.dumps({
+        "type": "AGENT_DECISION",
+        "action": "TRIGGER_EMERGENCY_CALL",
+        "decision": decision,
+    })
+    for ws in list(android_telemetry_sockets):
+        try:
+            await ws.send_text(payload)
+        except Exception:
+            android_telemetry_sockets.discard(ws)
+
+
 # ----------------- WebSockets: Telemetry & Decision Stream -----------------
 
 @app.websocket("/ws/telemetry")
 async def ws_telemetry_endpoint(websocket: WebSocket):
     """
-    Receives continuous motion (accelerometer) + GPS telemetry packets from Android.
-    Evaluates them through the AI Decision Agent and broadcasts them to the dashboard.
+    Receives real-time motion (accelerometer) + GPS (+ optional fake Test Mode HR)
+    from Android. Fuses with live HR-IMU dataset stream when Android uses dataset sync,
+    evaluates through the Multimodal Reasoning Agent, and returns decision + synced BPM.
     """
+    import time
     await websocket.accept()
-    logger.info("Android Client connected to /ws/telemetry")
-    global latest_telemetry, latest_decision
+    android_telemetry_sockets.add(websocket)
+    client_host = websocket.client.host if websocket.client else "unknown"
+    logger.info(f"Android Client ({client_host}) connected to /ws/telemetry")
+
+    global latest_telemetry, latest_decision, last_android_packet_time
     try:
         while True:
             text = await websocket.receive_text()
             data = json.loads(text)
+            last_android_packet_time = time.time()
+
+            # Fuse with HR-IMU Dataset unless Android Test Mode sent an explicit fake HR override
+            hr_mode = data.get("hr_source", "DATASET_SYNC")
+            hr_sample = hr_dataset.get_current_sample(advance_if_due=True)
+
+            if hr_mode == "FAKE_TEST_HR" and float(data.get("heart_rate_bpm", 0.0)) > 0:
+                # Use the Android Test Mode's simulated heart rate
+                effective_hr = float(data["heart_rate_bpm"])
+                hr_sample_for_ui = {
+                    **hr_sample,
+                    "hr_bpm": effective_hr,
+                    "rr_interval_ms": round(60000.0 / max(40.0, effective_hr), 1),
+                    "hr_source": "ANDROID_TEST_MODE",
+                    "activity_label": "Android Test Mode HR",
+                    "bpm_delta": round(effective_hr - hr_dataset.baseline_bpm, 1),
+                }
+            else:
+                # Sync real-time Android motion with the active HR-IMU Dataset stream
+                data["heart_rate_bpm"] = hr_sample["hr_bpm"]
+                data["hrv_rmssd_ms"] = hr_sample["hrv_rmssd_ms"]
+                data["hr_source"] = hr_sample["hr_source"]
+                hr_sample_for_ui = hr_sample
+
             latest_telemetry = data
-            
-            # Log raw telemetry
+
+            # Log fused telemetry
             log_telemetry(data)
-            
-            # Evaluate telemetry with AI Decision Agent
+
+            # Evaluate through Multimodal AI Reasoning Agent
             decision = agent.evaluate(data)
             latest_decision = decision
-            
-            # Broadcast live sensor data + AI decision to connected dashboards
-            payload = {
+
+            # Reply back to Android with synced BPM + Reasoning Agent Decision
+            ack_payload = {
+                "type": "AGENT_DECISION",
+                "synced_hr_bpm": data["heart_rate_bpm"],
+                "hr_source": data["hr_source"],
+                "agent_state": decision["state"],
+                "action": "TRIGGER_EMERGENCY_CALL" if decision["should_wake_android"] else "MONITOR",
+                "decision": decision,
+            }
+            await websocket.send_text(json.dumps(ack_payload))
+
+            # Broadcast live fused telemetry + decision to all Admin Web Dashboards
+            await broadcast_to_dashboards({
                 "type": "LIVE_TELEMETRY",
                 "telemetry": data,
-                "decision": decision
-            }
-            await broadcast_to_dashboards(payload)
-            
+                "decision": decision,
+                "hr_sample": hr_sample_for_ui,
+                "android_connected": True,
+                "client_ip": client_host,
+            })
+
     except WebSocketDisconnect:
-        logger.warning("Android Client disconnected from /ws/telemetry")
+        android_telemetry_sockets.discard(websocket)
+        logger.warning(f"Android Client ({client_host}) disconnected from /ws/telemetry")
+        await broadcast_to_dashboards({
+            "type": "ANDROID_STATUS",
+            "android_connected": len(android_telemetry_sockets) > 0,
+        })
     except Exception as e:
+        android_telemetry_sockets.discard(websocket)
         logger.error(f"Error in telemetry websocket: {e}")
+
 
 @app.websocket("/ws/dashboard")
 async def ws_dashboard_endpoint(websocket: WebSocket):
-    """
-    Broadcast channel for the Admin Web Dashboard UI to receive live telemetry,
-    live accelerometer charts, and AI decision events.
-    """
+    """Broadcast channel for the Admin Web Dashboard UI."""
     await websocket.accept()
     dashboard_sockets.add(websocket)
     logger.info(f"Admin Dashboard connected to /ws/dashboard. Total clients: {len(dashboard_sockets)}")
-    
-    # Send initial state
-    if latest_telemetry or latest_decision:
-        await websocket.send_text(json.dumps({
-            "type": "INITIAL_STATE",
-            "telemetry": latest_telemetry,
-            "decision": latest_decision
-        }))
-        
+
+    hr_sample = hr_dataset.get_current_sample(advance_if_due=False)
+    await websocket.send_text(json.dumps({
+        "type": "INITIAL_STATE",
+        "telemetry": latest_telemetry,
+        "decision": latest_decision,
+        "hr_sample": hr_sample,
+        "android_connected": len(android_telemetry_sockets) > 0,
+    }))
+
     try:
         while True:
-            # Keep-alive ping/pong
             await websocket.receive_text()
     except WebSocketDisconnect:
-        dashboard_sockets.remove(websocket)
+        dashboard_sockets.discard(websocket)
         logger.info("Admin Dashboard disconnected from /ws/dashboard")
+
 
 async def broadcast_to_dashboards(payload: Dict):
     text = json.dumps(payload)
@@ -194,6 +497,7 @@ async def broadcast_to_dashboards(payload: Dict):
             await ws.send_text(text)
         except Exception:
             dashboard_sockets.discard(ws)
+
 
 # ----------------- WebSockets: WebRTC Audio/Video Signaling -----------------
 
@@ -205,11 +509,10 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
     """
     await websocket.accept()
     global latest_webrtc_offer
-    
+
     if peer == "android":
         android_signaling_sockets.add(websocket)
         logger.info(f"Android client connected to WebRTC signaling. Total: {len(android_signaling_sockets)}")
-        # Notify dashboard that device is connected
         for ws in list(dashboard_signaling_sockets):
             try:
                 await ws.send_text(json.dumps({"type": "command", "action": "STATUS:CAMERA_CONNECTED"}))
@@ -218,7 +521,6 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
     elif peer == "dashboard":
         dashboard_signaling_sockets.add(websocket)
         logger.info(f"Dashboard connected to WebRTC signaling. Total: {len(dashboard_signaling_sockets)}")
-        # If there is a cached active offer, send it immediately
         if latest_webrtc_offer:
             try:
                 await websocket.send_text(latest_webrtc_offer)
@@ -233,14 +535,12 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
             data = json.loads(text)
             msg_type = data.get("type", "")
 
-            # Relay messages between Android and Dashboard
             if peer == "android":
                 if msg_type == "offer":
                     latest_webrtc_offer = text
                 elif msg_type == "command" and data.get("action") == "CANCEL_EMERGENCY":
                     latest_webrtc_offer = None
 
-                # Android -> Dashboard (offer, candidate, cancel alert)
                 for ws in list(dashboard_signaling_sockets):
                     try:
                         await ws.send_text(text)
@@ -249,7 +549,6 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
 
             elif peer == "dashboard":
                 if msg_type == "request_offer":
-                    # Ask all android clients to re-send offer
                     for ws in list(android_signaling_sockets):
                         try:
                             await ws.send_text(json.dumps({"type": "command", "action": "REGENERATE_OFFER"}))
@@ -258,7 +557,6 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
                 elif msg_type == "command" and data.get("action") == "CANCEL_EMERGENCY":
                     latest_webrtc_offer = None
 
-                # Dashboard -> Android (answer, candidate, remote command)
                 for ws in list(android_signaling_sockets):
                     try:
                         await ws.send_text(text)
@@ -276,7 +574,7 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
     except Exception as e:
         logger.error(f"Signaling error: {e}")
 
+
 if __name__ == "__main__":
     import uvicorn
-    # Bind to 0.0.0.0 so both the local Linux machine and Android device on local Wi-Fi can connect
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="0.0.0.0", port=SERVER_PORT)

@@ -1,15 +1,14 @@
 /**
- * app.js - Admin Web Dashboard interactive logic.
+ * app.js - Multimodal AIoT Emergency & Biometric Response Console
  * Handles:
- * 1. WebSockets for telemetry & decision stream
- * 2. WebRTC PeerConnection for 2-way live video/audio with Android client (No Mockups/Placeholders)
- * 3. OpenStreetMap tile layer + Offline Visual GPS Radar fallback
- * 4. Real-time Chart.js accelerometer graphs
- * 5. Web Audio API synthesized alarm siren
- * 6. Remote commands dispatch (Torch, Camera Switch, Request Stream, Cancel)
+ * 1. WebSockets for telemetry, HR-IMU dataset stream & WebRTC signaling
+ * 2. Real-time Chart.js Accelerometer & Heart Rate BPM waveforms
+ * 3. Multimodal Synchronization Pipeline HUD (Motion + HR + Geofence -> Agent)
+ * 4. OpenStreetMap Geofence + Offline Visual GPS Radar fallback
+ * 5. Real WebRTC 2-way live video/audio stream + Remote Admin Commands
+ * 6. Backend-evaluated Simulation Suite
  */
 
-// Global State
 let dashboardWs = null;
 let signalingWs = null;
 let peerConnection = null;
@@ -18,6 +17,11 @@ let isEmergencyActive = false;
 let isSirenMuted = false;
 let audioContext = null;
 let sirenOscillator = null;
+let isDatasetPlaying = true;
+
+// Thresholds
+let motionThreshold = 25.0;
+let hrThresholdBpm = 115.0;
 
 // Telemetry & Map Coordinates
 let currentDeviceLat = 37.7749;
@@ -26,34 +30,39 @@ let safeZoneLat = 37.7749;
 let safeZoneLon = -122.4194;
 let safeZoneRadius = 100;
 
-// Chart.js instance
+// Charts
 let accelChart = null;
+let hrChart = null;
 const MAX_CHART_SAMPLES = 50;
 const chartLabels = Array(MAX_CHART_SAMPLES).fill('');
 const gForceData = Array(MAX_CHART_SAMPLES).fill(9.8);
 const accelXData = Array(MAX_CHART_SAMPLES).fill(0.0);
 const accelYData = Array(MAX_CHART_SAMPLES).fill(0.0);
 const accelZData = Array(MAX_CHART_SAMPLES).fill(9.8);
+const hrBpmData = Array(MAX_CHART_SAMPLES).fill(71.0);
 
-// Leaflet Map Elements
+// Map
 let map = null;
 let deviceMarker = null;
 let safeZoneCircle = null;
 let isMapAvailable = false;
 
 document.addEventListener('DOMContentLoaded', () => {
-    initChart();
+    motionThreshold = parseFloat(document.getElementById('inputMotionThresh').value) || 25.0;
+    hrThresholdBpm = parseFloat(document.getElementById('inputHrThresh').value) || 115.0;
+
+    initCharts();
     initOpenStreetMap();
     initWebSockets();
     initControls();
     loadPastDecisions();
 });
 
-// ---------------- 1. Chart.js Initialization ----------------
+// ---------------- 1. Charts Initialization ----------------
 
-function initChart() {
-    const ctx = document.getElementById('accelerometerChart').getContext('2d');
-    accelChart = new Chart(ctx, {
+function initCharts() {
+    const accelCtx = document.getElementById('accelerometerChart').getContext('2d');
+    accelChart = new Chart(accelCtx, {
         type: 'line',
         data: {
             labels: chartLabels,
@@ -62,15 +71,15 @@ function initChart() {
                     label: 'Total G-Force (m/s²)',
                     data: gForceData,
                     borderColor: '#00e5ff',
-                    backgroundColor: 'rgba(0, 229, 255, 0.08)',
+                    backgroundColor: 'rgba(0, 229, 255, 0.09)',
                     borderWidth: 2,
                     fill: true,
                     tension: 0.3,
                     pointRadius: 0
                 },
                 {
-                    label: 'Impact Threshold (25 m/s²)',
-                    data: Array(MAX_CHART_SAMPLES).fill(25.0),
+                    label: 'Motion Threshold',
+                    data: Array(MAX_CHART_SAMPLES).fill(motionThreshold),
                     borderColor: '#ff1744',
                     borderWidth: 1.5,
                     borderDash: [5, 5],
@@ -78,7 +87,7 @@ function initChart() {
                     fill: false
                 },
                 {
-                    label: 'X (Lateral)',
+                    label: 'X',
                     data: accelXData,
                     borderColor: '#94a3b8',
                     borderWidth: 1,
@@ -86,15 +95,15 @@ function initChart() {
                     hidden: true
                 },
                 {
-                    label: 'Y (Longitudinal)',
+                    label: 'Y',
                     data: accelYData,
-                    borderColor: '#ffd600',
+                    borderColor: '#fbbf24',
                     borderWidth: 1,
                     pointRadius: 0,
                     hidden: true
                 },
                 {
-                    label: 'Z (Vertical)',
+                    label: 'Z',
                     data: accelZData,
                     borderColor: '#00e676',
                     borderWidth: 1,
@@ -111,58 +120,108 @@ function initChart() {
                 y: {
                     min: 0,
                     max: 45,
-                    grid: { color: 'rgba(35, 49, 80, 0.4)' },
-                    ticks: { color: '#64748b', font: { family: 'JetBrains Mono' } }
+                    grid: { color: 'rgba(33, 48, 77, 0.45)' },
+                    ticks: { color: '#64748b', font: { family: 'JetBrains Mono', size: 10 } }
                 },
-                x: {
-                    display: false
-                }
+                x: { display: false }
             },
             plugins: {
-                legend: {
-                    labels: { color: '#94a3b8', font: { size: 10 } }
+                legend: { labels: { color: '#94a3b8', font: { size: 10 } } }
+            }
+        }
+    });
+
+    const hrCtx = document.getElementById('heartRateChart').getContext('2d');
+    hrChart = new Chart(hrCtx, {
+        type: 'line',
+        data: {
+            labels: chartLabels,
+            datasets: [
+                {
+                    label: 'Heart Rate (BPM)',
+                    data: hrBpmData,
+                    borderColor: '#fb7185',
+                    backgroundColor: 'rgba(251, 113, 133, 0.14)',
+                    borderWidth: 2.2,
+                    fill: true,
+                    tension: 0.35,
+                    pointRadius: 0
+                },
+                {
+                    label: 'HR Threshold (BPM)',
+                    data: Array(MAX_CHART_SAMPLES).fill(hrThresholdBpm),
+                    borderColor: '#fbbf24',
+                    borderWidth: 1.5,
+                    borderDash: [5, 5],
+                    pointRadius: 0,
+                    fill: false
                 }
+            ]
+        },
+        options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            animation: false,
+            scales: {
+                y: {
+                    min: 45,
+                    max: 185,
+                    grid: { color: 'rgba(33, 48, 77, 0.45)' },
+                    ticks: { color: '#94a3b8', font: { family: 'JetBrains Mono', size: 10 } }
+                },
+                x: { display: false }
+            },
+            plugins: {
+                legend: { labels: { color: '#94a3b8', font: { size: 10 } } }
             }
         }
     });
 }
 
-function updateChart(g, x, y, z) {
+function updateAccelChart(g, x, y, z) {
     gForceData.shift();
     gForceData.push(g);
-
     accelXData.shift();
     accelXData.push(x);
-
     accelYData.shift();
     accelYData.push(y);
-
     accelZData.shift();
     accelZData.push(z);
-
     accelChart.update('none');
+}
+
+function updateHrChart(bpm) {
+    if (!bpm || bpm <= 0) return;
+    hrBpmData.shift();
+    hrBpmData.push(bpm);
+    hrChart.update('none');
+}
+
+function updateThresholdLines() {
+    if (accelChart) {
+        accelChart.data.datasets[1].data = Array(MAX_CHART_SAMPLES).fill(motionThreshold);
+        accelChart.update('none');
+    }
+    if (hrChart) {
+        hrChart.data.datasets[1].data = Array(MAX_CHART_SAMPLES).fill(hrThresholdBpm);
+        hrChart.update('none');
+    }
 }
 
 // ---------------- 2. OpenStreetMap (OSM) Initialization ----------------
 
 function initOpenStreetMap() {
     try {
-        if (typeof L === 'undefined') {
-            throw new Error("Leaflet library not loaded");
-        }
+        if (typeof L === 'undefined') throw new Error("Leaflet not loaded");
 
-        map = L.map('map', {
-            zoomControl: true,
-            attributionControl: true
-        }).setView([safeZoneLat, safeZoneLon], 16);
+        map = L.map('map', { zoomControl: true, attributionControl: true })
+            .setView([safeZoneLat, safeZoneLon], 16);
 
-        // Official OpenStreetMap Tile Layer (100% Free, Open Source ODbL)
         L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
             maxZoom: 19,
-            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a> contributors'
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>'
         }).addTo(map);
 
-        // Green Safe Zone Geofence Circle
         safeZoneCircle = L.circle([safeZoneLat, safeZoneLon], {
             color: '#00e676',
             fillColor: '#00e676',
@@ -170,7 +229,6 @@ function initOpenStreetMap() {
             radius: safeZoneRadius
         }).addTo(map).bindPopup("Safe Zone (Campus / Home)");
 
-        // Android Device Location Marker
         const deviceIcon = L.divIcon({
             className: 'custom-map-pin',
             html: `<div style="background-color:#00e5ff; width:16px; height:16px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 10px #00e5ff;"></div>`,
@@ -178,14 +236,13 @@ function initOpenStreetMap() {
             iconAnchor: [8, 8]
         });
 
-        deviceMarker = L.marker([currentDeviceLat, currentDeviceLon], { icon: deviceIcon }).addTo(map)
-            .bindPopup("Android Client Device");
+        deviceMarker = L.marker([currentDeviceLat, currentDeviceLon], { icon: deviceIcon })
+            .addTo(map).bindPopup("Android Client Device");
 
         isMapAvailable = true;
         document.getElementById('offlineRadar').style.display = 'none';
-
     } catch (err) {
-        console.warn("OpenStreetMap / Leaflet tiles offline or unavailable. Activating Offline Visual GPS Radar:", err);
+        console.warn("OSM offline fallback activated:", err);
         isMapAvailable = false;
         document.getElementById('map').style.display = 'none';
         document.getElementById('offlineRadar').style.display = 'flex';
@@ -194,120 +251,181 @@ function initOpenStreetMap() {
 
 function updateMap(lat, lon, inSafeZone) {
     if (!lat || !lon || (lat === 0 && lon === 0)) {
-        document.getElementById('currentGpsCoords').innerText = "Acquiring GPS fix (Network / Satellites)…";
+        document.getElementById('currentGpsCoords').innerText = "Acquiring GPS fix…";
         return;
     }
 
     currentDeviceLat = lat;
     currentDeviceLon = lon;
-
     document.getElementById('currentGpsCoords').innerText = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
 
     if (isMapAvailable && map && deviceMarker) {
         deviceMarker.setLatLng([lat, lon]);
         const pinColor = inSafeZone ? '#00e676' : '#ff1744';
-        const pinHtml = `<div style="background-color:${pinColor}; width:16px; height:16px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 10px ${pinColor};"></div>`;
         deviceMarker.setIcon(L.divIcon({
             className: 'custom-map-pin',
-            html: pinHtml,
+            html: `<div style="background-color:${pinColor}; width:16px; height:16px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 10px ${pinColor};"></div>`,
             iconSize: [16, 16],
             iconAnchor: [8, 8]
         }));
     } else {
-        // Update Offline Visual Radar
         updateOfflineRadar(lat, lon, inSafeZone);
     }
 
-    // Update Zone Badge
     const zoneBadge = document.getElementById('zoneBadge');
+    const nodeZone = document.getElementById('nodeZone');
+    document.getElementById('fusionZoneVal').innerText = inSafeZone ? 'INSIDE SAFE' : 'OUTSIDE SAFE';
+    document.getElementById('fusionZoneSub').innerText = `${lat.toFixed(4)}, ${lon.toFixed(4)}`;
+
     if (inSafeZone) {
         zoneBadge.className = 'zone-badge safe';
         zoneBadge.innerText = 'ZONE: SAFE (CAMPUS/HOME)';
+        nodeZone.className = 'fusion-node safe-ok';
     } else {
         zoneBadge.className = 'zone-badge outside';
         zoneBadge.innerText = 'ZONE: OUTSIDE SAFE ZONE';
+        nodeZone.className = 'fusion-node';
     }
 }
 
 function updateOfflineRadar(lat, lon, inSafeZone) {
     const pin = document.getElementById('radarDevicePin');
     if (!pin) return;
-
-    // Calculate relative offset from safe zone
     const dLat = (lat - safeZoneLat) * 111000;
     const dLon = (lon - safeZoneLon) * 111000 * Math.cos(safeZoneLat * Math.PI / 180);
-    
-    // Scale 200m to 100px radius
     const scale = 100 / 200;
     const posX = Math.max(-100, Math.min(100, dLon * scale));
     const posY = Math.max(-100, Math.min(100, -dLat * scale));
-
     pin.style.left = `calc(50% + ${posX}px)`;
     pin.style.top = `calc(50% + ${posY}px)`;
     pin.style.backgroundColor = inSafeZone ? '#00e676' : '#ff1744';
-    pin.style.boxShadow = `0 0 12px ${inSafeZone ? '#00e676' : '#ff1744'}`;
 }
 
-// ---------------- 3. WebSockets (Telemetry & WebRTC Signaling) ----------------
+// ---------------- 3. WebSockets ----------------
 
 function initWebSockets() {
     const loc = window.location;
     const wsProto = loc.protocol === 'https:' ? 'wss:' : 'ws:';
-    
-    // Connect Dashboard Telemetry Feed
-    const dashboardUrl = `${wsProto}//${loc.host}/ws/dashboard`;
-    dashboardWs = new WebSocket(dashboardUrl);
 
-    dashboardWs.onopen = () => {
-        console.log("Connected to dashboard telemetry WebSocket");
-    };
+    dashboardWs = new WebSocket(`${wsProto}//${loc.host}/ws/dashboard`);
+    dashboardWs.onmessage = (event) => handleDashboardMessage(JSON.parse(event.data));
+    dashboardWs.onclose = () => setTimeout(initWebSockets, 3000);
 
-    dashboardWs.onmessage = (event) => {
-        const msg = JSON.parse(event.data);
-        handleDashboardMessage(msg);
-    };
+    signalingWs = new WebSocket(`${wsProto}//${loc.host}/ws/signaling?peer=dashboard`);
+    signalingWs.onopen = () => signalingWs.send(JSON.stringify({ type: "request_offer" }));
+    signalingWs.onmessage = (event) => handleSignalingMessage(JSON.parse(event.data));
+    signalingWs.onclose = () => setTimeout(initWebSockets, 3000);
+}
 
-    dashboardWs.onclose = () => {
-        setTimeout(initWebSockets, 3000);
-    };
+function updateHeartRateUI(hr) {
+    if (!hr || !hr.hr_bpm) return;
+    const bpm = Number(hr.hr_bpm);
+    const isHigh = bpm >= hrThresholdBpm;
 
-    // Connect WebRTC Signaling Feed
-    const signalingUrl = `${wsProto}//${loc.host}/ws/signaling?peer=dashboard`;
-    signalingWs = new WebSocket(signalingUrl);
+    document.getElementById('chipHrBpm').innerText = `${bpm.toFixed(0)} BPM`;
+    document.getElementById('chipHrBpm').className = isHigh ? 'chip-hr critical' : 'chip-hr';
 
-    signalingWs.onopen = () => {
-        console.log("Connected to WebRTC signaling WebSocket");
-        // Request live offer if phone is already active
-        signalingWs.send(JSON.stringify({ type: "request_offer" }));
-    };
+    const bigNum = document.getElementById('hrBigBpm');
+    bigNum.innerText = bpm.toFixed(0);
+    bigNum.className = isHigh ? 'hr-big-num critical' : 'hr-big-num';
 
-    signalingWs.onmessage = (event) => {
-        const msg = JSON.parse(event.data);
-        handleSignalingMessage(msg);
-    };
+    const delta = hr.bpm_delta !== undefined ? hr.bpm_delta : (bpm - 72.0);
+    const sign = delta >= 0 ? '+' : '';
+    document.getElementById('hrDelta').innerText = `Δ ${sign}${delta.toFixed(1)} vs base`;
 
-    signalingWs.onclose = () => {
-        setTimeout(initWebSockets, 3000);
-    };
+    document.getElementById('hrRrInterval').innerText = `${(hr.rr_interval_ms || (60000 / bpm)).toFixed(0)} ms`;
+    document.getElementById('hrvRmssd').innerText = `${(hr.hrv_rmssd_ms || 32.0).toFixed(1)} ms`;
+    document.getElementById('hrSourceLabel').innerText = (hr.hr_source || 'DATASET').replace('HR_IMU_DATASET:', '');
+
+    if (hr.activity_label) {
+        document.getElementById('datasetActivityLabel').innerText =
+            `${hr.activity_label}${hr.sample_idx ? ` (#${hr.sample_idx}/${hr.total_samples})` : ''}`;
+    }
+
+    // Pulse animation rate proportional to BPM
+    const beatSec = Math.max(0.35, 60.0 / bpm);
+    document.getElementById('hrPulseIcon').style.animationDuration = `${beatSec.toFixed(2)}s`;
+
+    // Update Fusion Strip HR node
+    const nodeHr = document.getElementById('nodeHr');
+    document.getElementById('fusionHrVal').innerText = `${bpm.toFixed(0)} BPM`;
+    document.getElementById('fusionHrStatus').innerText = isHigh ? `ELEVATED (≥ ${hrThresholdBpm})` : 'NORMAL BASELINE';
+    nodeHr.className = isHigh ? 'fusion-node triggered' : 'fusion-node';
+
+    updateHrChart(bpm);
+}
+
+function setAndroidConnectionStatus(connected, deviceId, clientIp) {
+    const dot = document.getElementById('androidDot');
+    const txt = document.getElementById('androidStatusText');
+    if (connected) {
+        dot.className = 'status-dot green';
+        txt.innerText = `ANDROID: CONNECTED${clientIp ? ` (${clientIp})` : ''}`;
+    } else {
+        dot.className = 'status-dot grey';
+        txt.innerText = 'ANDROID: WAITING';
+    }
 }
 
 function handleDashboardMessage(msg) {
+    if (msg.type === "HR_DATASET_TICK") {
+        updateHeartRateUI(msg.hr_sample);
+        if (msg.android_connected !== undefined) {
+            setAndroidConnectionStatus(msg.android_connected);
+        }
+        return;
+    }
+
+    if (msg.type === "ANDROID_STATUS") {
+        setAndroidConnectionStatus(msg.android_connected);
+        return;
+    }
+
+    if (msg.type === "THRESHOLD_UPDATE") {
+        motionThreshold = msg.impact_threshold;
+        hrThresholdBpm = msg.hr_threshold_bpm;
+        document.getElementById('inputMotionThresh').value = motionThreshold;
+        document.getElementById('inputHrThresh').value = hrThresholdBpm;
+        updateThresholdLines();
+        return;
+    }
+
     if (msg.type === "LIVE_TELEMETRY" || msg.type === "INITIAL_STATE") {
         const t = msg.telemetry || {};
         const d = msg.decision || {};
+        const hr = msg.hr_sample;
 
-        // Update Android Connection Indicator
-        document.getElementById('androidDot').className = 'status-dot green';
-        document.getElementById('androidStatusText').innerText = `ANDROID CLIENT: CONNECTED (${t.device_id || 'Client'})`;
+        if (msg.android_connected !== undefined) {
+            setAndroidConnectionStatus(msg.android_connected, t.device_id, msg.client_ip);
+        } else if (t.device_id && t.device_id !== 'dashboard_sim') {
+            setAndroidConnectionStatus(true, t.device_id, msg.client_ip);
+        }
 
-        // Update Telemetry Display
-        const gForce = t.g_force || 9.8;
-        document.getElementById('chipGForce').innerText = `${gForce.toFixed(1)} m/s²`;
-        document.getElementById('valX').innerText = (t.accel_x || 0).toFixed(2);
-        document.getElementById('valY').innerText = (t.accel_y || 0).toFixed(2);
-        document.getElementById('valZ').innerText = (t.accel_z || 0).toFixed(2);
+        if (hr) {
+            updateHeartRateUI(hr);
+        } else if (t.heart_rate_bpm) {
+            updateHeartRateUI({
+                hr_bpm: t.heart_rate_bpm,
+                hrv_rmssd_ms: t.hrv_rmssd_ms || 30.0,
+                hr_source: t.hr_source || 'TELEMETRY',
+            });
+        }
 
-        updateChart(gForce, t.accel_x || 0, t.accel_y || 0, t.accel_z || 0);
+        if (t.g_force !== undefined) {
+            const gForce = Number(t.g_force);
+            document.getElementById('chipGForce').innerText = `${gForce.toFixed(1)} m/s²`;
+            document.getElementById('valX').innerText = (t.accel_x || 0).toFixed(2);
+            document.getElementById('valY').innerText = (t.accel_y || 0).toFixed(2);
+            document.getElementById('valZ').innerText = (t.accel_z || 0).toFixed(2);
+
+            const isMotionHigh = gForce >= motionThreshold;
+            const nodeMotion = document.getElementById('nodeMotion');
+            document.getElementById('fusionMotionVal').innerText = `${gForce.toFixed(1)} m/s²`;
+            document.getElementById('fusionMotionStatus').innerText = isMotionHigh ? `IMPACT (≥ ${motionThreshold})` : 'NORMAL MOTION';
+            nodeMotion.className = isMotionHigh ? 'fusion-node triggered' : 'fusion-node';
+
+            updateAccelChart(gForce, t.accel_x || 0, t.accel_y || 0, t.accel_z || 0);
+        }
 
         if (t.latitude !== undefined && t.longitude !== undefined) {
             updateMap(t.latitude, t.longitude, t.in_safe_zone);
@@ -316,7 +434,6 @@ function handleDashboardMessage(msg) {
             }
         }
 
-        // Process AI Decision
         if (d && d.state) {
             handleAgentDecision(d);
         }
@@ -326,37 +443,61 @@ function handleDashboardMessage(msg) {
 function handleAgentDecision(d) {
     const badge = document.getElementById('emergencyBadge');
     const stateText = document.getElementById('emergencyStateText');
+    const nodeAgent = document.getElementById('nodeAgent');
+    const agentVal = document.getElementById('fusionAgentVal');
+    const agentSub = document.getElementById('fusionAgentSub');
 
     if (d.state === "TRUE_EMERGENCY") {
         isEmergencyActive = true;
         badge.className = 'status-indicator-badge emergency-state-badge active-emergency';
-        stateText.innerText = `🚨 CRITICAL EMERGENCY (CONF: ${(d.confidence * 100).toFixed(0)}%)`;
+        stateText.innerText = `🚨 SYNCED EMERGENCY (${(d.confidence * 100).toFixed(0)}%)`;
+
+        nodeAgent.className = 'fusion-node fusion-result triggered';
+        agentVal.innerText = 'TRUE EMERGENCY';
+        agentSub.innerText = 'Motion + HR Synced! Alert Sent';
 
         document.getElementById('valPeakG').innerText = `${d.g_force.toFixed(1)} m/s²`;
         document.getElementById('hudGForce').innerText = `Impact: ${d.g_force.toFixed(1)} m/s²`;
+        document.getElementById('hudHr').innerText = `Heart Rate: ${(d.heart_rate_bpm || 0).toFixed(0)} BPM`;
         document.getElementById('hudLocation').innerText = `GPS: ${d.latitude.toFixed(4)}, ${d.longitude.toFixed(4)}`;
 
-        // Expand/Highlight WebRTC video card & play siren
         document.getElementById('webrtcCallCard').classList.add('alarm-active');
         playEmergencySiren();
 
-        // If video stream is not yet active, show connecting state
         const video = document.getElementById('remoteVideo');
         if (video.style.display !== 'block') {
-            setStreamStatus('warning', 'fa-tower-broadcast fa-fade', 'Connecting to Android Camera…', 'Emergency confirmed. Establishing WebRTC peer connection.');
+            setStreamStatus('warning', 'fa-tower-broadcast fa-fade', 'Connecting to Android Camera…', 'Synced emergency confirmed. Establishing WebRTC live stream.');
         }
 
         appendDecisionRow(d);
 
-    } else if (d.action === "WITHHELD_SAFE_ZONE") {
-        badge.className = 'status-indicator-badge emergency-state-badge';
-        stateText.innerText = `STATE: SAFE ZONE SUPPRESSION`;
+    } else if (d.action === "WITHHELD_SAFE_ZONE" || d.action === "WITHHELD_NORMAL_HR") {
+        badge.className = 'status-indicator-badge emergency-state-badge watch-hr';
+        stateText.innerText = `WITHHELD: ${d.action === 'WITHHELD_SAFE_ZONE' ? 'SAFE ZONE' : 'NORMAL HR'}`;
+
+        nodeAgent.className = 'fusion-node fusion-result safe-ok';
+        agentVal.innerText = 'WITHHELD (FALSE ALARM)';
+        agentSub.innerText = d.action === 'WITHHELD_NORMAL_HR' ? 'Motion spike, HR normal' : 'Inside Safe Zone';
+
+        appendDecisionRow(d);
+
+    } else if (d.state === "ELEVATED_HR_WATCH") {
+        if (!isEmergencyActive) {
+            badge.className = 'status-indicator-badge emergency-state-badge watch-hr';
+            stateText.innerText = `ELEVATED HR WATCH`;
+            nodeAgent.className = 'fusion-node fusion-result';
+            agentVal.innerText = 'HR WATCH';
+            agentSub.innerText = 'High HR — awaiting motion sync';
+        }
         appendDecisionRow(d);
 
     } else {
         if (!isEmergencyActive) {
             badge.className = 'status-indicator-badge emergency-state-badge';
-            stateText.innerText = `STATE: MONITORING`;
+            stateText.innerText = 'AGENT: MONITORING';
+            nodeAgent.className = 'fusion-node fusion-result';
+            agentVal.innerText = 'MONITORING';
+            agentSub.innerText = 'Requires Motion & HR Sync';
         }
     }
 }
@@ -367,24 +508,24 @@ function appendDecisionRow(d) {
 
     let badgeClass = 'badge-normal';
     if (d.state === 'TRUE_EMERGENCY') badgeClass = 'badge-emergency';
-    else if (d.action === 'WITHHELD_SAFE_ZONE') badgeClass = 'badge-withheld';
+    else if (d.action === 'WITHHELD_SAFE_ZONE' || d.action === 'WITHHELD_NORMAL_HR') badgeClass = 'badge-withheld';
+    else if (d.state === 'ELEVATED_HR_WATCH') badgeClass = 'badge-watch';
 
     const timeStr = d.timestamp ? d.timestamp.split('T')[1].substring(0, 8) : new Date().toLocaleTimeString();
+    const hrVal = d.heart_rate_bpm ? `${Number(d.heart_rate_bpm).toFixed(0)} BPM` : '--';
 
     tr.innerHTML = `
         <td>${timeStr}</td>
         <td><span class="badge ${badgeClass}">${d.state}</span></td>
         <td><strong>${(d.confidence * 100).toFixed(0)}%</strong></td>
-        <td>${d.g_force.toFixed(1)} m/s²</td>
+        <td>${Number(d.g_force).toFixed(1)} m/s²</td>
+        <td style="color:${Number(d.heart_rate_bpm) >= hrThresholdBpm ? '#ff5252' : '#fb7185'}"><strong>${hrVal}</strong></td>
         <td>${d.in_safe_zone ? '<span style="color:#00e676">INSIDE</span>' : '<span style="color:#ff1744">OUTSIDE</span>'}</td>
         <td>${d.reasoning}</td>
     `;
 
     tbody.insertBefore(tr, tbody.firstChild);
-
-    if (tbody.children.length > 40) {
-        tbody.removeChild(tbody.lastChild);
-    }
+    if (tbody.children.length > 40) tbody.removeChild(tbody.lastChild);
 }
 
 async function loadPastDecisions() {
@@ -399,36 +540,28 @@ async function loadPastDecisions() {
     }
 }
 
-// ---------------- 4. Real WebRTC Live Camera Stream (No Placeholders) ----------------
+// ---------------- 4. WebRTC Live Camera Stream ----------------
 
 async function handleSignalingMessage(msg) {
-    console.log("Signaling message received:", msg.type, msg);
-
     if (msg.type === "offer") {
         await acceptIncomingCall(msg.sdp);
-    } else if (msg.type === "candidate") {
-        if (peerConnection && msg.candidate) {
-            try {
-                await peerConnection.addIceCandidate(new RTCIceCandidate({
-                    candidate: msg.candidate,
-                    sdpMid: msg.sdpMid,
-                    sdpMLineIndex: msg.sdpMLineIndex
-                }));
-            } catch (err) {
-                console.error("Error adding remote ICE candidate:", err);
-            }
+    } else if (msg.type === "candidate" && peerConnection && msg.candidate) {
+        try {
+            await peerConnection.addIceCandidate(new RTCIceCandidate({
+                candidate: msg.candidate,
+                sdpMid: msg.sdpMid,
+                sdpMLineIndex: msg.sdpMLineIndex
+            }));
+        } catch (err) {
+            console.error("Error adding ICE candidate:", err);
         }
     } else if (msg.type === "command") {
         const action = msg.action || "";
         if (action === "CANCEL_EMERGENCY") {
             endEmergencyCall();
         } else if (action === "STATUS:CAMERA_PERMISSION_NOT_GRANTED") {
-            setStreamStatus(
-                'error',
-                'fa-triangle-exclamation',
-                'Camera Permission Not Granted on Device',
-                'The Android app was not granted CAMERA or RECORD_AUDIO permission. Please allow permissions in Android Settings.'
-            );
+            setStreamStatus('error', 'fa-triangle-exclamation', 'Camera Permission Not Granted on Device',
+                'Allow CAMERA and RECORD_AUDIO permissions in Android Settings.');
         } else if (action === "STATUS:CAMERA_CONNECTED") {
             setStreamStatus('info', 'fa-video', 'Device Camera Active', 'WebRTC stream starting…');
         }
@@ -436,45 +569,29 @@ async function handleSignalingMessage(msg) {
 }
 
 async function acceptIncomingCall(remoteOfferSdp) {
-    console.log("Accepting incoming WebRTC live camera stream from Android...");
-
     const video = document.getElementById('remoteVideo');
-    video.muted = true; // Essential: allows autoplay without user gesture block
+    video.muted = true;
 
-    // Setup RTCPeerConnection with STUN + LAN support
-    const config = {
-        iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
-    };
-    if (peerConnection) {
-        peerConnection.close();
-    }
+    const config = { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] };
+    if (peerConnection) peerConnection.close();
     peerConnection = new RTCPeerConnection(config);
 
-    // Track remote camera video and mic audio
     peerConnection.ontrack = (event) => {
-        console.log("Remote WebRTC track received:", event.track.kind);
         if (event.streams && event.streams[0]) {
             video.srcObject = event.streams[0];
         } else {
-            if (!video.srcObject) {
-                video.srcObject = new MediaStream();
-            }
+            if (!video.srcObject) video.srcObject = new MediaStream();
             video.srcObject.addTrack(event.track);
         }
-
-        // Display active live stream
         video.style.display = 'block';
         document.getElementById('streamStatusOverlay').style.display = 'none';
         document.getElementById('videoHud').style.display = 'flex';
-        
         const livePill = document.getElementById('livePill');
         livePill.className = 'live-pill active';
         livePill.innerHTML = '<i class="fa-solid fa-circle"></i> LIVE CAMERA FEED';
-
         video.play().catch(e => console.warn("Video play exception:", e));
     };
 
-    // Relay local ICE candidates to phone
     peerConnection.onicecandidate = (event) => {
         if (event.candidate && signalingWs && signalingWs.readyState === WebSocket.OPEN) {
             signalingWs.send(JSON.stringify({
@@ -486,65 +603,43 @@ async function acceptIncomingCall(remoteOfferSdp) {
         }
     };
 
-    // Attach Admin microphone for 2-way audio if available
     try {
         if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
             localAdminStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-            localAdminStream.getTracks().forEach(track => {
-                peerConnection.addTrack(track, localAdminStream);
-            });
-            console.log("Admin microphone attached for 2-way response.");
+            localAdminStream.getTracks().forEach(track => peerConnection.addTrack(track, localAdminStream));
         }
     } catch (micErr) {
-        console.warn("Admin mic not available (ignoring talkback):", micErr);
+        console.warn("Admin mic unavailable:", micErr);
     }
 
-    // Set Remote Offer and Create Local Answer
-    await peerConnection.setRemoteDescription(new RTCSessionDescription({
-        type: 'offer',
-        sdp: remoteOfferSdp
-    }));
-
+    await peerConnection.setRemoteDescription(new RTCSessionDescription({ type: 'offer', sdp: remoteOfferSdp }));
     const answer = await peerConnection.createAnswer();
     await peerConnection.setLocalDescription(answer);
 
     if (signalingWs && signalingWs.readyState === WebSocket.OPEN) {
-        signalingWs.send(JSON.stringify({
-            type: 'answer',
-            sdp: answer.sdp
-        }));
+        signalingWs.send(JSON.stringify({ type: 'answer', sdp: answer.sdp }));
     }
 }
 
 function setStreamStatus(type, iconClass, title, desc) {
     const overlay = document.getElementById('streamStatusOverlay');
-    const iconWrapper = document.getElementById('statusIconWrapper');
-    const icon = document.getElementById('statusIcon');
-    const titleEl = document.getElementById('statusTitle');
-    const descEl = document.getElementById('statusDesc');
-
     overlay.style.display = 'flex';
     document.getElementById('remoteVideo').style.display = 'none';
     document.getElementById('videoHud').style.display = 'none';
-
-    iconWrapper.className = 'status-icon-wrapper ' + (type || '');
-    icon.className = 'fa-solid ' + iconClass;
-    titleEl.innerText = title;
-    descEl.innerText = desc;
+    document.getElementById('statusIconWrapper').className = 'status-icon-wrapper ' + (type || '');
+    document.getElementById('statusIcon').className = 'fa-solid ' + iconClass;
+    document.getElementById('statusTitle').innerText = title;
+    document.getElementById('statusDesc').innerText = desc;
 }
 
 function sendRemoteCommand(action) {
     if (signalingWs && signalingWs.readyState === WebSocket.OPEN) {
-        signalingWs.send(JSON.stringify({
-            type: 'command',
-            action: action
-        }));
-        console.log("Dispatched remote command to Android:", action);
+        signalingWs.send(JSON.stringify({ type: 'command', action }));
     } else {
         fetch('/api/command', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ action: action })
+            body: JSON.stringify({ action })
         });
     }
 }
@@ -552,40 +647,29 @@ function sendRemoteCommand(action) {
 function endEmergencyCall() {
     isEmergencyActive = false;
     stopEmergencySiren();
-
-    if (peerConnection) {
-        peerConnection.close();
-        peerConnection = null;
-    }
-    if (localAdminStream) {
-        localAdminStream.getTracks().forEach(t => t.stop());
-        localAdminStream = null;
-    }
+    if (peerConnection) { peerConnection.close(); peerConnection = null; }
+    if (localAdminStream) { localAdminStream.getTracks().forEach(t => t.stop()); localAdminStream = null; }
 
     setStreamStatus('normal', 'fa-video-slash', 'Live Camera Stream Standby', 'Emergency ended. Live stream disconnected.');
-
     document.getElementById('webrtcCallCard').classList.remove('alarm-active');
     document.getElementById('livePill').className = 'live-pill';
     document.getElementById('livePill').innerHTML = '<i class="fa-solid fa-circle"></i> WEBRTC READY';
     document.getElementById('emergencyBadge').className = 'status-indicator-badge emergency-state-badge';
-    document.getElementById('emergencyStateText').innerText = 'STATE: MONITORING';
+    document.getElementById('emergencyStateText').innerText = 'AGENT: MONITORING';
 }
 
-// ---------------- 5. Synthesized Emergency Audio Siren ----------------
+// ---------------- 5. Siren Audio ----------------
 
 function playEmergencySiren() {
     if (isSirenMuted) return;
     try {
-        if (!audioContext) {
-            audioContext = new (window.AudioContext || window.webkitAudioContext)();
-        }
+        if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
         if (sirenOscillator) return;
 
         sirenOscillator = audioContext.createOscillator();
         const gainNode = audioContext.createGain();
-
         sirenOscillator.type = 'sawtooth';
-        gainNode.gain.setValueAtTime(0.2, audioContext.currentTime);
+        gainNode.gain.setValueAtTime(0.18, audioContext.currentTime);
 
         const now = audioContext.currentTime;
         sirenOscillator.frequency.setValueAtTime(700, now);
@@ -604,10 +688,7 @@ function playEmergencySiren() {
 
 function stopEmergencySiren() {
     if (sirenOscillator) {
-        try {
-            sirenOscillator.stop();
-            sirenOscillator.disconnect();
-        } catch (e) {}
+        try { sirenOscillator.stop(); sirenOscillator.disconnect(); } catch (e) {}
         sirenOscillator = null;
     }
 }
@@ -615,131 +696,146 @@ function stopEmergencySiren() {
 // ---------------- 6. Controls & Simulation Handlers ----------------
 
 function initControls() {
-    // Switch Camera Button
-    document.getElementById('btnSwitchCamera').addEventListener('click', () => {
-        sendRemoteCommand('SWITCH_CAMERA');
+    // Copy Server IP button
+    document.getElementById('btnCopyIp').addEventListener('click', () => {
+        const ip = document.getElementById('serverIpValue').innerText;
+        navigator.clipboard?.writeText(ip).catch(() => {});
+        const btn = document.getElementById('btnCopyIp');
+        btn.querySelector('.copy-icon').className = 'fa-solid fa-check copy-icon';
+        setTimeout(() => { btn.querySelector('.copy-icon').className = 'fa-regular fa-copy copy-icon'; }, 1800);
     });
 
-    // Toggle Flashlight Button
-    document.getElementById('btnToggleFlashlight').addEventListener('click', () => {
-        sendRemoteCommand('TOGGLE_FLASH');
+    // Apply thresholds
+    document.getElementById('btnApplyThresholds').addEventListener('click', async () => {
+        const imp = parseFloat(document.getElementById('inputMotionThresh').value) || 25.0;
+        const hr = parseFloat(document.getElementById('inputHrThresh').value) || 115.0;
+        await fetch('/api/config/thresholds', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ impact_threshold: imp, hr_threshold_bpm: hr })
+        });
     });
 
-    // Unmute / Mute Video Audio
+    // Dataset Scenario selector
+    const scenarioSel = document.getElementById('datasetScenarioSelect');
+    scenarioSel.addEventListener('change', async () => {
+        await fetch('/api/dataset/scenario', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scenario: scenarioSel.value, is_playing: isDatasetPlaying })
+        });
+    });
+
+    // Play/Pause dataset stream
+    document.getElementById('btnToggleDatasetPlay').addEventListener('click', async () => {
+        isDatasetPlaying = !isDatasetPlaying;
+        document.getElementById('btnToggleDatasetPlay').innerHTML = isDatasetPlaying
+            ? '<i class="fa-solid fa-pause"></i> Pause'
+            : '<i class="fa-solid fa-play"></i> Play';
+        await fetch('/api/dataset/scenario', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ scenario: scenarioSel.value, is_playing: isDatasetPlaying })
+        });
+    });
+
+    // WebRTC controls
+    document.getElementById('btnSwitchCamera').addEventListener('click', () => sendRemoteCommand('SWITCH_CAMERA'));
+    document.getElementById('btnToggleFlashlight').addEventListener('click', () => sendRemoteCommand('TOGGLE_FLASH'));
     document.getElementById('btnToggleAudio').addEventListener('click', () => {
         const video = document.getElementById('remoteVideo');
         video.muted = !video.muted;
-        document.getElementById('audioBtnText').innerText = video.muted ? "Unmute Audio" : "Mute Audio";
+        document.getElementById('audioBtnText').innerText = video.muted ? "Unmute" : "Mute";
     });
-
-    // Request Live Camera Stream Button
     document.getElementById('btnRequestStream').addEventListener('click', () => {
         sendRemoteCommand('REQUEST_STREAM');
-        setStreamStatus('info', 'fa-rotate fa-spin', 'Requesting Live Camera Stream…', 'Signaling phone to open camera and stream feed.');
+        setStreamStatus('info', 'fa-rotate fa-spin', 'Requesting Live Camera Stream…', 'Signaling phone to open camera.');
     });
-
-    // End Emergency Button
     document.getElementById('btnCancelEmergency').addEventListener('click', () => {
         sendRemoteCommand('CANCEL_EMERGENCY');
         endEmergencyCall();
     });
 
-    // Mute Host Siren
     document.getElementById('btnMuteSiren').addEventListener('click', () => {
         isSirenMuted = !isSirenMuted;
         stopEmergencySiren();
-        document.getElementById('btnMuteSiren').innerText = isSirenMuted ? "Unmute Host Siren" : "Mute Host Siren";
+        document.getElementById('btnMuteSiren').innerHTML = isSirenMuted
+            ? '<i class="fa-solid fa-volume-high"></i> Unmute Host Siren'
+            : '<i class="fa-solid fa-volume-xmark"></i> Mute Host Siren';
     });
 
-    // Clear UI Logs
     document.getElementById('btnClearLog').addEventListener('click', () => {
         document.getElementById('decisionTableBody').innerHTML = '';
     });
 
-    // Set Safe Zone to current Device GPS
     document.getElementById('btnUpdateSafeZone').addEventListener('click', async () => {
         if (currentDeviceLat && currentDeviceLon && currentDeviceLat !== 0) {
             safeZoneLat = currentDeviceLat;
             safeZoneLon = currentDeviceLon;
             if (safeZoneCircle) safeZoneCircle.setLatLng([safeZoneLat, safeZoneLon]);
             document.getElementById('safeZoneDisplay').innerText = `${safeZoneLat.toFixed(4)}, ${safeZoneLon.toFixed(4)}`;
-
             await fetch('/api/config/safezone', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    latitude: safeZoneLat,
-                    longitude: safeZoneLon,
-                    radius_meters: safeZoneRadius,
-                    enabled: true
-                })
+                body: JSON.stringify({ latitude: safeZoneLat, longitude: safeZoneLon, radius_meters: safeZoneRadius, enabled: true })
             });
-            alert(`Safe zone center updated to device GPS: ${safeZoneLat.toFixed(5)}, ${safeZoneLon.toFixed(5)}`);
-        } else {
-            alert("Waiting for valid device GPS fix before setting Safe Zone.");
         }
     });
 
-    // Simulation Handlers
-    document.getElementById('simFallSpike').addEventListener('click', () => {
-        injectSimulatedTelemetry({
-            type: "FALL_TRIGGER",
-            g_force: 32.4,
-            accel_x: 18.2,
-            accel_y: 12.1,
-            accel_z: 23.8,
-            latitude: 37.7850,
-            longitude: -122.4050,
-            in_safe_zone: false,
-            trigger_source: "MANUAL_TEST"
-        });
-    });
+    // Backend-Evaluated Simulation Suite
+    document.getElementById('simSyncedEmergency').addEventListener('click', () => runBackendSimulation({
+        type: "FALL_TRIGGER",
+        g_force: 32.4,
+        heart_rate_bpm: 148.0,
+        hrv_rmssd_ms: 10.5,
+        accel_x: 18.2, accel_y: 12.1, accel_z: 23.8,
+        latitude: 37.7850, longitude: -122.4050,
+        in_safe_zone: false,
+        trigger_source: "MANUAL_TEST"
+    }));
 
-    document.getElementById('simSafeFall').addEventListener('click', () => {
-        injectSimulatedTelemetry({
-            type: "FALL_TRIGGER",
-            g_force: 27.8,
-            accel_x: 12.0,
-            accel_y: 8.5,
-            accel_z: 22.1,
-            latitude: safeZoneLat,
-            longitude: safeZoneLon,
-            in_safe_zone: true,
-            trigger_source: "MANUAL_TEST"
-        });
-    });
+    document.getElementById('simMotionOnlyFalseAlarm').addEventListener('click', () => runBackendSimulation({
+        type: "FALL_TRIGGER",
+        g_force: 30.1,
+        heart_rate_bpm: 74.0,
+        hrv_rmssd_ms: 38.2,
+        accel_x: 16.0, accel_y: 10.4, accel_z: 23.2,
+        latitude: 37.7850, longitude: -122.4050,
+        in_safe_zone: false,
+        trigger_source: "MANUAL_TEST"
+    }));
 
-    document.getElementById('simNormalWalk').addEventListener('click', () => {
-        injectSimulatedTelemetry({
-            type: "TELEMETRY",
-            g_force: 11.2,
-            accel_x: 1.2,
-            accel_y: 2.1,
-            accel_z: 10.8,
-            latitude: currentDeviceLat,
-            longitude: currentDeviceLon,
-            in_safe_zone: true,
-            trigger_source: "AUTO_SENSOR"
-        });
-    });
+    document.getElementById('simSafeFall').addEventListener('click', () => runBackendSimulation({
+        type: "FALL_TRIGGER",
+        g_force: 28.4,
+        heart_rate_bpm: 142.0,
+        hrv_rmssd_ms: 12.1,
+        accel_x: 12.0, accel_y: 8.5, accel_z: 22.1,
+        latitude: safeZoneLat, longitude: safeZoneLon,
+        in_safe_zone: true,
+        trigger_source: "MANUAL_TEST"
+    }));
+
+    document.getElementById('simNormalWalk').addEventListener('click', () => runBackendSimulation({
+        type: "TELEMETRY",
+        g_force: 11.2,
+        heart_rate_bpm: 84.0,
+        hrv_rmssd_ms: 33.0,
+        accel_x: 1.2, accel_y: 2.1, accel_z: 10.8,
+        latitude: currentDeviceLat, longitude: currentDeviceLon,
+        in_safe_zone: true,
+        trigger_source: "AUTO_SENSOR"
+    }));
 }
 
-function injectSimulatedTelemetry(data) {
-    handleDashboardMessage({
-        type: "LIVE_TELEMETRY",
-        telemetry: data,
-        decision: {
-            timestamp: new Date().toISOString(),
-            state: data.in_safe_zone ? "NON_EMERGENCY_WITHHELD" : "TRUE_EMERGENCY",
-            action: data.in_safe_zone ? "WITHHELD_SAFE_ZONE" : "ALARM_ACTIVATED",
-            confidence: data.in_safe_zone ? 0.88 : 0.98,
-            g_force: data.g_force,
-            latitude: data.latitude,
-            longitude: data.longitude,
-            in_safe_zone: data.in_safe_zone,
-            reasoning: data.in_safe_zone 
-                ? `Simulated fall (${data.g_force} m/s²) inside Safe Zone. Suppressed.` 
-                : `Simulated high-impact fall (${data.g_force} m/s²) outside Safe Zone geofence.`
-        }
-    });
+async function runBackendSimulation(payload) {
+    try {
+        await fetch('/api/simulate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+    } catch (e) {
+        console.error("Simulation request failed:", e);
+    }
 }

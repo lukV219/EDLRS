@@ -1,22 +1,24 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="primary">#E53935</color>
-    <color name="primary_variant">#B71C1C</color>
+    <color name="primary">#FF1744</color>
+    <color name="primary_variant">#BE123C</color>
     <color name="on_primary">#FFFFFF</color>
-    
-    <color name="secondary">#1E88E5</color>
-    <color name="secondary_variant">#1565C0</color>
+
+    <color name="secondary">#3B82F6</color>
+    <color name="secondary_variant">#2563EB</color>
     <color name="on_secondary">#FFFFFF</color>
-    
-    <color name="background_dark">#0F172A</color>
-    <color name="surface_dark">#1E293B</color>
-    <color name="surface_card">#334155</color>
+
+    <color name="background_dark">#070B14</color>
+    <color name="surface_dark">#121B2E</color>
+    <color name="surface_elevated">#19253F</color>
+    <color name="surface_card">#21304D</color>
     <color name="on_surface">#F8FAFC</color>
     <color name="text_muted">#94A3B8</color>
-    
+
     <color name="emergency_red">#FF1744</color>
-    <color name="emergency_red_dark">#D50000</color>
+    <color name="emergency_red_dark">#B91C1C</color>
+    <color name="hr_rose">#FB7185</color>
     <color name="safe_green">#00E676</color>
-    <color name="warning_amber">#FFD600</color>
+    <color name="warning_amber">#FBBF24</color>
     <color name="cyan_accent">#00E5FF</color>
 </resources>
