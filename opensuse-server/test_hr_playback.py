@@ -68,6 +68,39 @@ class HeartRatePlaybackTests(unittest.TestCase):
                 self.play(engine, 112)
                 self.assertFalse(self.agent.hr_reported)
 
+    def test_repository_profiles_use_csv_bpm_and_timestamps(self):
+        profiles = {}
+        with DATASET.open(encoding="utf-8", newline="") as csv_file:
+            for row in csv.DictReader(csv_file):
+                profiles.setdefault(row["scenario"], []).append(row)
+
+        engine = HeartRateDatasetEngine(DATASET)
+        self.assertEqual({item["scenario"] for item in engine.list_scenarios()}, set(profiles))
+        for profile, rows in profiles.items():
+            with self.subTest(profile=profile):
+                engine.configure(profile, True, 100)
+                for row in rows:
+                    scheduled_at = 100 + float(row["elapsed_sec"])
+                    sample = engine.advance(scheduled_at)
+                    self.assertIsNotNone(sample)
+                    self.assertEqual(sample.scheduled_at, scheduled_at)
+                    self.assertEqual(sample.data["scenario"], profile)
+                    self.assertEqual(sample.data["hr_bpm"], float(row["hr_bpm"]))
+
+    def test_missing_or_unreadable_csv_includes_expected_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "hr_imu_dataset.csv"
+            with self.assertRaises(RuntimeError) as error:
+                HeartRateDatasetEngine(missing)
+            self.assertIn(str(missing), str(error.exception))
+            self.assertIsInstance(error.exception.__cause__, FileNotFoundError)
+
+        with patch.object(Path, "open", side_effect=PermissionError("Permission denied")):
+            with self.assertRaises(RuntimeError) as error:
+                HeartRateDatasetEngine(DATASET)
+            self.assertIn(str(DATASET.absolute()), str(error.exception))
+            self.assertIn("Permission denied", str(error.exception))
+
     def test_spike_low_missing_and_invalid_samples_break_continuity(self):
         for interruption in (95, "missing", "", "nan"):
             with self.subTest(interruption=interruption):

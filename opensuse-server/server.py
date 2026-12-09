@@ -11,6 +11,7 @@ import os
 import socket
 import time
 from contextlib import asynccontextmanager, suppress
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
@@ -27,8 +28,8 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(me
 logger = logging.getLogger("AIoT_Server")
 
 SERVER_PORT = int(os.environ.get("AIOT_PORT", "8000"))
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-HR_DATASET_PATH = os.path.join(BASE_DIR, "datasets", "hr_imu_dataset.csv")
+BASE_DIR = Path(__file__).resolve().parent
+HR_DATASET_PATH = BASE_DIR / "datasets" / "hr_imu_dataset.csv"
 
 
 def _to_float(value, default: Optional[float] = None) -> Optional[float]:
@@ -102,11 +103,10 @@ def get_local_lan_ips() -> List[str]:
     return ips
 
 
-# Initialize SQLite database
+# Validate the repository CSV before initializing the rest of the server.
+hr_dataset = HeartRateDatasetEngine(HR_DATASET_PATH)
 init_db()
 
-# Initialize HR-IMU Dataset Engine & Multimodal Reasoning Agent
-hr_dataset = HeartRateDatasetEngine(HR_DATASET_PATH)
 agent = EmergencyDecisionAgent(
     # Safe zone is unset until the dashboard/user configures it (no dummy coords).
     safe_lat=None,
