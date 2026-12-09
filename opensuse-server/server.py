@@ -255,6 +255,8 @@ agent = EmergencyDecisionAgent(
     safe_lon=None,
     safe_radius_meters=100.0,
     enable_safe_zone=True,
+    # A fall event must reach 60/100 on the explainable fall signature.
+    fall_score_threshold=60.0,
 )
 
 # Active WebSocket connections
@@ -365,6 +367,19 @@ class SimulationRequest(BaseModel):
     longitude: float = 0.0
     in_safe_zone: bool = False
     trigger_source: str = "MANUAL_TEST"
+    # Optional phone-side fall signature (B2). Missing values fall back to a
+    # legacy impact-only evaluation for old simulations.
+    impact_peak_g: Optional[float] = None
+    impact_duration_ms: Optional[float] = None
+    impact_impulse: Optional[float] = None
+    free_fall_detected: Optional[bool] = None
+    free_fall_ms: Optional[float] = None
+    post_impact_stillness: Optional[bool] = None
+    post_impact_std_dev: Optional[float] = None
+    orientation_change_deg: Optional[float] = None
+    pickup_detected: Optional[bool] = None
+    exercise_cadence: Optional[bool] = None
+    time_to_stillness_ms: Optional[float] = None
 
 
 # ----------------- HTTP Routes -----------------
@@ -534,6 +549,8 @@ async def run_server_simulation(sim: SimulationRequest):
 @app.post("/api/command")
 async def send_command(cmd: RemoteCommand):
     """Relay admin remote control command to connected Android client."""
+    if cmd.action == "CANCEL_EMERGENCY":
+        agent.resolve_incident()
     msg = json.dumps({"type": "command", "action": cmd.action})
     sent_count = 0
     for ws in list(android_signaling_sockets):
@@ -729,6 +746,7 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
                     latest_webrtc_offer = text
                 elif msg_type == "command" and data.get("action") == "CANCEL_EMERGENCY":
                     latest_webrtc_offer = None
+                    agent.resolve_incident()
 
                 for ws in list(dashboard_signaling_sockets):
                     try:
@@ -745,6 +763,7 @@ async def ws_signaling_endpoint(websocket: WebSocket, peer: Optional[str] = "unk
                             pass
                 elif msg_type == "command" and data.get("action") == "CANCEL_EMERGENCY":
                     latest_webrtc_offer = None
+                    agent.resolve_incident()
 
                 for ws in list(android_signaling_sockets):
                     try:

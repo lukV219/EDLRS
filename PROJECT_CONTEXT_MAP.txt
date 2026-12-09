@@ -49,7 +49,7 @@ Uncommitted work at generation time (do not revert; treat as user work):
 │           │   ├── EmergencyActivity.kt      264 Lock-screen wakeup + WebRTC caller UI
 │           │   ├── SensorMonitorService.kt   584 Foreground sensor/GPS service + WS telemetry
 │           │   ├── sensor/
-│           │   │   ├── FallDetectionEngine.kt 132 Impact + 2s stillness state machine
+│           │   │   ├── FallDetectionEngine.kt  Physical fall signature: free-fall, impact, stillness, orientation, pickup
 │           │   │   └── TelemetryData.kt       71  Gson telemetry JSON model (wire contract)
 │           │   ├── webrtc/
 │           │   │   ├── WebRtcClient.kt       325 PeerConnection, Camera2, audio, torch
@@ -66,7 +66,7 @@ Uncommitted work at generation time (do not revert; treat as user work):
 └── opensuse-server/                          Python 3 FastAPI host
     ├── server.py                             719 FastAPI app: HTTP API, 3 WebSockets, lifespan,
     │                                             HR-IMU dataset engine (class lines 79-211)
-    ├── decision_agent.py                     267 Multimodal decision tree + host audible alarm
+    ├── decision_agent.py                     Multimodal fall-signature scorer + incident latch + host alarm
     ├── database.py                           167 SQLite schema + insert/query helpers
     ├── test_telemetry.py                     102 CLI WebSocket test client (localhost:8000)
     ├── run_server.sh                         36  venv bootstrap + uvicorn runner
@@ -143,75 +143,94 @@ Server globals (server.py):
   latest_webrtc_offer : raw offer text (cached, cleared on disconnect/CANCEL)
   last_android_packet_time : float epoch
 
-Agent temporal memory (decision_agent.py):
-  last_motion_spike_ts / last_motion_spike_g
-  last_high_hr_ts / last_high_hr_bpm
-  last_emergency_ts (4 s wake-up cooldown)
-  last_logged_non_emergency_ts (DB log throttling)
-  sync_window_sec = 8.0 s: motion spike and high HR are considered "synced" if
-  both occurred within 8 s.
+Agent memory / incident state (decision_agent.py):
+  last_motion_spike_ts / last_motion_spike_g  (HR-watch + exercise context only)
+  last_high_hr_ts / last_high_hr_bpm          (HR watch state)
+  last_logged_non_emergency_ts                (DB log throttling)
+  motion_spike_history                        (deque, rhythmic-exercise guard)
+  incident_id / incident_started_ts / incident_active
+      one fall -> one alarm -> one phone wakeup. Latched until the user
+      cancels (signaling CANCEL_EMERGENCY or /api/command) or 180 s expire.
+  fall_score_threshold = 60/100
+  sync_window_sec = 8.0 s is now only the HR-watch horizon, NOT a trigger rule.
 
-FallDetectionEngine (Android) state machine:
-  MONITORING --magnitude >= threshold--> AWAITING_STILLNESS
+FallDetectionEngine (Android) physical model:
+  MONITORING --magnitude >= threshold--> AWAITING_STILLNESS (impact sample is
+  NOT added to pre-impact history, so the free-fall scan stays clean)
+  Pre-impact: rolling 1.5 s history; free-fall = contiguous |a| < 4 m/s² for
+      100-800 ms immediately before the impact; pre-impact gravity vector.
+  Impact: peak G, duration above threshold (500 ms window), impulse =
+      integral of (|a| - 9.8) dt.
   AWAITING_STILLNESS:
-     after 2000 ms, if stddev(samples) <= 3.0 AND |mean - 9.8| <= 4.0
-        -> onFallConfirmed(peakG)
-     aborts if magnitude > 22.0 and >600 ms since impact
-  Constants: stillnessWindowMs=2000, stillnessVarianceThreshold=3.0,
-  cancel motion >22, mean-near-gravity tolerance 4.0.
+     samples after 500 ms are collected; at 2000 ms require
+     stddev <= 3.0 AND |mean - 9.8| <= 4.0, otherwise reject.
+     rejects early if |a| > 22 after 650 ms or post-impact stddev > 8
+     (pickup / jogging / handling), or rhythmic cadence.
+  Orientation change = angle between mean gravity vectors before impact and
+      at the end of the stillness window.
+  Outputs FallFeatures -> FALL_TRIGGER telemetry fields.
 
 --------------------------------------------------------------------------------
-5. DECISION AGENT TRUTH TABLE (decision_agent.py :: evaluate, lines 99-267)
+5. DECISION AGENT TRUTH TABLE (decision_agent.py :: evaluate)
 --------------------------------------------------------------------------------
 Inputs read from telemetry:
   type, g_force, heart_rate_bpm, hrv_rmssd_ms, hr_source, latitude, longitude,
-  trigger_source, in_safe_zone.
-Thresholds: effective_impact_thresh = agent.impact_threshold (25.0 default)
-            effective_hr_thresh    = agent.hr_threshold_bpm (115.0 default)
-Geofence: server-side Haversine against agent.safe_lat/lon/radius.
-  For trigger_source in ("MANUAL_TEST","DATASET_REPLAY"):
-      effective_safe_zone = telemetry.in_safe_zone (flag wins; server coords ignored)
-  Otherwise:
-      effective_safe_zone = telemetry.in_safe_zone OR server-side inside-geofence
+  trigger_source, in_safe_zone, and the optional fall-signature fields:
+  impact_peak_g, impact_duration_ms, impact_impulse, free_fall_detected,
+  free_fall_ms, post_impact_stillness, post_impact_std_dev,
+  orientation_change_deg, pickup_detected, exercise_cadence,
+  time_to_stillness_ms.
 
-motion_triggered_now = g_force >= impact_thresh OR type == "FALL_TRIGGER"
-hr_triggered_now     = heart_rate_bpm >= hr_thresh
-motion_recent = motion spike within sync_window (8 s, includes this packet)
-hr_recent     = high HR within sync_window (includes this packet)
-synced_multimodal = motion_recent AND hr_recent
+Core rule change (v2):
+  Raw g_force >= threshold is NO LONGER a fall trigger. Only
+  type == "FALL_TRIGGER" (phone-confirmed signature) or MANUAL_SOS can raise
+  an emergency. HR alone never triggers; demo/synthetic HR sources
+  (HR_IMU_DATASET*, DATASET_SYNC, SIMULATION_MODE, FAKE_TEST_HR, ...) are
+  informational only. Real HR would add corroboration in `risk_score`.
+
+Fall score (0-100, deterministic and reported in decision.factors):
+  impact peak >= threshold            +30 (+ up to 15 for excess)
+  free-fall detected                  +25 (+5 if 100-600 ms)
+  free-fall explicitly absent         -15
+  post-impact stillness               +20
+  post-impact motion / pickup         -10 / -35
+  impact duration 40-350 ms           +8; >700 ms -12
+  impact impulse >= 4 m/s            +up to 5
+  orientation change >=45/25/ <10     +15 / +8 / -5
+  post-impact stddev >6               -15
+  rhythmic exercise + no free-fall    -25
 
 Priority-ordered branches:
-  1) type == "MANUAL_SOS"
-       state=TRUE_EMERGENCY, action=ALARM_ACTIVATED, confidence=1.00,
-       should_wake_android=True, log=True, host audible alarm.
-  2) synced_multimodal == True
-       if effective_safe_zone and agent.enable_safe_zone:
-           state=NON_EMERGENCY_WITHHELD, action=WITHHELD_SAFE_ZONE, conf=0.89,
-           log throttled to >2 s; no wake.
-       else:
-           state=TRUE_EMERGENCY, action=ALARM_ACTIVATED,
-           conf = min(0.99, 0.78 + g_score + hr_score + hrv_bonus)
-             g_score  = min(0.10, max(0,(peak_g - impact_thresh)*0.005))
-             hr_score = min(0.10, max(0,(peak_hr - hr_thresh)*0.003))
-             hrv_bonus= 0.04 if hrv_rmssd < 20 ms
-           wake if (now-last_emergency_ts)>4 s OR trigger_source=="MANUAL_TEST";
-           host alarm; log=True; then reset_sync_window().
-  3) motion_triggered_now and not hr_recent
-       state=NON_EMERGENCY_WITHHELD, action=WITHHELD_NORMAL_HR, conf=0.85,
-       log throttled >1.5 s.
-  4) hr_triggered_now and not motion_recent
-       state=ELEVATED_HR_WATCH, action=MONITORING_HR_ELEVATED, conf=0.74,
-       log throttled >4 s.
-  5) else
-       state=MONITORING, action=WITHHELD_NORMAL_MOTION, conf=0.96, no log.
+  1) type in ("CANCEL_ALERT","CANCEL_EMERGENCY")
+       resolve incident; state=MONITORING, action=INCIDENT_RESOLVED.
+  2) type == "MANUAL_SOS"
+       latch incident, state=TRUE_EMERGENCY, action=ALARM_ACTIVATED,
+       confidence=1.00, wake=True, log=True, host audible alarm.
+  3) incident_active and not expired
+       state=TRUE_EMERGENCY, action=EMERGENCY_LATCHED, confidence=1.0,
+       wake=False, no DB log (dashboard does not append latched rows).
+  4) type == "FALL_TRIGGER"
+       score the signature.
+       if effective_safe_zone -> NON_EMERGENCY_WITHHELD/WITHHELD_SAFE_ZONE.
+       elif exercise cadence and no free-fall -> WITHHELD_EXERCISE.
+       elif score >= 60 -> latch incident, TRUE_EMERGENCY/ALARM_ACTIVATED,
+            confidence = score/100, wake=True, log=True.
+       else -> NON_EMERGENCY_WITHHELD with WITHHELD_PICKUP,
+            WITHHELD_NO_FALL_SIGNATURE or WITHHELD_WEAK_SIGNATURE.
+       Legacy FALL_TRIGGER without features (dashboard simulator) keeps
+       impact-only behaviour and scores >=65 (70 for MANUAL_TEST).
+  5) HR elevated + rhythmic exercise -> ELEVATED_HR_WATCH/MONITORING_EXERCISE.
+  6) HR elevated, no fall event       -> ELEVATED_HR_WATCH, never an alarm.
+  7) else                             -> MONITORING.
 
 Returned decision dict fields (also stored/broadcast):
-  timestamp, state, action, confidence, g_force, heart_rate_bpm, hr_source,
-  hrv_rmssd_ms, motion_active, hr_elevated, synced_alert,
-  should_wake_android, latitude, longitude, in_safe_zone,
-  distance_to_safe_m (-1 if unknown/inf), reasoning (human string).
+  timestamp, state, action, confidence, risk_score, risk_threshold, factors,
+  fall_features, incident_id, incident_active, g_force, heart_rate_bpm,
+  hr_source, hr_used_for_decision, hrv_rmssd_ms, motion_active, hr_elevated,
+  exercise_cadence, synced_alert, should_wake_android, latitude, longitude,
+  in_safe_zone, distance_to_safe_m (-1 if unknown/inf), reasoning.
 
-Host audible alarm (trigger_host_audible_alert, lines 72-97):
+Host audible alarm (trigger_host_audible_alert):
   writes BEL \a x3 then tries pw-play, paplay, aplay with freedesktop alarm
   sounds; silently ignores failures.
 
@@ -549,9 +568,10 @@ Simulation:
 --------------------------------------------------------------------------------
 14. KNOWN ISSUES / GOTCHAS / RISKS
 --------------------------------------------------------------------------------
-1. README is slightly stale: it describes G-force + safe-zone only. Current code
-   also fuses HR-IMU dataset HR, Test-Mode fake HR, and an 8 s sync window.
-   Treat source code as the source of truth.
+1. Reasoning v2 (2026-12-09) changed the trigger contract: only a phone
+   FALL_TRIGGER with a fall signature (or MANUAL_SOS) can raise an emergency;
+   raw G-force and HR alone never do. Demo HR (HR_IMU_DATASET/FAKE_TEST_HR)
+   is informational. Safe-zone suppression is still full suppression.
 2. Gradle wrapper declares gradle-9.6.0-bin.zip while AGP is 8.5.1. AGP 8.5 does
    not officially support Gradle 9.x; the Android build may fail on a clean
    machine. Check `android-app/gradle/wrapper/gradle-wrapper.properties` and pin
@@ -602,14 +622,17 @@ Simulation:
 15. WHERE TO LOOK (task -> exact files / line ranges)
 --------------------------------------------------------------------------------
 Modify AI decision rules / confidence / states:
-  opensuse-server/decision_agent.py lines 99-267 (evaluate); constants 19-43.
+  opensuse-server/decision_agent.py :: evaluate() + _score_fall_signature();
+  constructor constants at the top of the class (fall_score_threshold,
+  incident_max_duration_sec, exercise_window_sec, exercise_min_spikes).
 Add/change HTTP endpoint or WS:
   opensuse-server/server.py:
-    HR-IMU engine class 79-211; Pydantic models 302-338; HTTP routes 339-508;
-    telemetry WS 525-607; dashboard WS 608-631; signaling WS 643-716;
-    broadcast helper 632-642.
+    HR-IMU engine class HeartRateDatasetEngine; Pydantic models (SimulationRequest,
+    DeviceSettings etc.); HTTP routes (@app.get/post); telemetry WS
+    (@app.websocket("/ws/telemetry")); dashboard WS (/ws/dashboard);
+    signaling WS (/ws/signaling); broadcast helper.
 Change DB schema or queries:
-  opensuse-server/database.py (init_db 26-73, inserts 76-149, queries 152-167).
+  opensuse-server/database.py (init_db, log_decision, log_telemetry, recent queries).
 Change HR sample stream / add scenario:
   opensuse-server/server.py (HeartRateDatasetEngine, lines 79-211) +
   opensuse-server/datasets/hr_imu_dataset.csv.
@@ -625,7 +648,7 @@ Change Android config UI:
   MainActivity.kt + res/layout/activity_main.xml + res/values/{strings,colors,themes}.xml.
 Change emergency call/WebRTC/remote controls:
   EmergencyActivity.kt, webrtc/WebRtcClient.kt, webrtc/SignalingClient.kt,
-  server.py signaling WS 504-575, app.js 543-659.
+  server.py /ws/signaling handler, app.js handleSignalingMessage/endEmergencyCall.
 Change permissions / services:
   app/src/main/AndroidManifest.xml (+ app/build.gradle.kts for SDK/deps).
 Change startup/installation:

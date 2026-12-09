@@ -21,6 +21,32 @@ let sirenAutoStopTimer = null;
 let sirenArmed = true; // one short beep burst per emergency session; re-armed on dismiss
 let isDatasetPlaying = true;
 
+// Live decision log throttling: telemetry arrives at ~4 Hz, but the evidence
+// table should not get four identical rows per second.
+let lastLiveDecisionKey = '';
+let lastLiveDecisionTs = 0;
+const WITHHELD_FALL_ACTIONS = new Set([
+    'WITHHELD_SAFE_ZONE',
+    'WITHHELD_EXERCISE',
+    'WITHHELD_PICKUP',
+    'WITHHELD_NO_FALL_SIGNATURE',
+    'WITHHELD_WEAK_SIGNATURE',
+    'WITHHELD_NORMAL_HR'
+]);
+
+function isWithheldFallAction(action) {
+    return WITHHELD_FALL_ACTIONS.has(String(action || ''));
+}
+
+function appendLiveDecision(d) {
+    const now = Date.now();
+    const key = `${d.state || ''}:${d.action || ''}`;
+    if (key === lastLiveDecisionKey && now - lastLiveDecisionTs < 4000) return;
+    lastLiveDecisionKey = key;
+    lastLiveDecisionTs = now;
+    appendDecisionRow(d);
+}
+
 // Thresholds
 let motionThreshold = 25.0;
 let hrThresholdBpm = 115.0;
@@ -540,11 +566,13 @@ function handleAgentDecision(d) {
     if (d.state === "TRUE_EMERGENCY") {
         isEmergencyActive = true;
         badge.className = 'status-indicator-badge emergency-state-badge active-emergency';
-        stateText.innerText = `🚨 SYNCED EMERGENCY (${(d.confidence * 100).toFixed(0)}%)`;
+        stateText.innerText = `🚨 FALL EMERGENCY (${(d.confidence * 100).toFixed(0)}%)`;
 
         nodeAgent.className = 'fusion-node fusion-result triggered';
         agentVal.innerText = 'TRUE EMERGENCY';
-        agentSub.innerText = 'Motion + HR Synced! Alert Sent';
+        agentSub.innerText = d.action === 'EMERGENCY_LATCHED'
+            ? 'Incident active — awaiting cancel'
+            : 'Fall signature confirmed! Alert sent';
 
         document.getElementById('valPeakG').innerText = `${d.g_force.toFixed(1)} m/s²`;
         document.getElementById('hudGForce').innerText = `Impact: ${d.g_force.toFixed(1)} m/s²`;
@@ -566,17 +594,35 @@ function handleAgentDecision(d) {
             setStreamStatus('warning', 'fa-tower-broadcast fa-fade', 'Connecting to Android Camera…', 'Synced emergency confirmed. Establishing WebRTC live stream.');
         }
 
-        appendDecisionRow(d);
+        // Latched packets repeat the same incident on every telemetry frame;
+        // only log the initial alarm so the evidence table stays readable.
+        if (d.action !== 'EMERGENCY_LATCHED') appendDecisionRow(d);
 
-    } else if (d.action === "WITHHELD_SAFE_ZONE" || d.action === "WITHHELD_NORMAL_HR") {
+    } else if (isWithheldFallAction(d.action)) {
         badge.className = 'status-indicator-badge emergency-state-badge watch-hr';
-        stateText.innerText = `WITHHELD: ${d.action === 'WITHHELD_SAFE_ZONE' ? 'SAFE ZONE' : 'NORMAL HR'}`;
+        const withheldLabels = {
+            WITHHELD_SAFE_ZONE: 'SAFE ZONE',
+            WITHHELD_EXERCISE: 'EXERCISE',
+            WITHHELD_PICKUP: 'PHONE PICKED UP',
+            WITHHELD_NO_FALL_SIGNATURE: 'NO FALL SIGNATURE',
+            WITHHELD_WEAK_SIGNATURE: 'WEAK SIGNATURE',
+            WITHHELD_NORMAL_HR: 'NORMAL HR'
+        };
+        const withheldDetails = {
+            WITHHELD_SAFE_ZONE: 'Inside Safe Zone',
+            WITHHELD_EXERCISE: 'Rhythmic exercise, no free-fall',
+            WITHHELD_PICKUP: 'Picked up right after impact',
+            WITHHELD_NO_FALL_SIGNATURE: 'No free-fall phase',
+            WITHHELD_WEAK_SIGNATURE: 'Fall evidence too weak',
+            WITHHELD_NORMAL_HR: 'Motion spike, HR normal'
+        };
+        stateText.innerText = `WITHHELD: ${withheldLabels[d.action] || String(d.action).replace('WITHHELD_', '').replace(/_/g, ' ')}`;
 
         nodeAgent.className = 'fusion-node fusion-result safe-ok';
         agentVal.innerText = 'WITHHELD (FALSE ALARM)';
-        agentSub.innerText = d.action === 'WITHHELD_NORMAL_HR' ? 'Motion spike, HR normal' : 'Inside Safe Zone';
+        agentSub.innerText = withheldDetails[d.action] || 'Fall signature rejected';
 
-        appendDecisionRow(d);
+        appendLiveDecision(d);
 
     } else if (d.state === "ELEVATED_HR_WATCH") {
         if (!isEmergencyActive) {
@@ -584,9 +630,9 @@ function handleAgentDecision(d) {
             stateText.innerText = `ELEVATED HR WATCH`;
             nodeAgent.className = 'fusion-node fusion-result';
             agentVal.innerText = 'HR WATCH';
-            agentSub.innerText = 'High HR — awaiting motion sync';
+            agentSub.innerText = 'High HR — no fall event';
         }
-        appendDecisionRow(d);
+        appendLiveDecision(d);
 
     } else {
         if (!isEmergencyActive) {
@@ -594,7 +640,7 @@ function handleAgentDecision(d) {
             stateText.innerText = 'AGENT: MONITORING';
             nodeAgent.className = 'fusion-node fusion-result';
             agentVal.innerText = 'MONITORING';
-            agentSub.innerText = 'Requires Motion & HR Sync';
+            agentSub.innerText = 'Fall signature required';
         }
     }
 }
@@ -605,7 +651,7 @@ function appendDecisionRow(d) {
 
     let badgeClass = 'badge-normal';
     if (d.state === 'TRUE_EMERGENCY') badgeClass = 'badge-emergency';
-    else if (d.action === 'WITHHELD_SAFE_ZONE' || d.action === 'WITHHELD_NORMAL_HR') badgeClass = 'badge-withheld';
+    else if (isWithheldFallAction(d.action)) badgeClass = 'badge-withheld';
     else if (d.state === 'ELEVATED_HR_WATCH') badgeClass = 'badge-watch';
 
     const timeStr = d.timestamp ? d.timestamp.split('T')[1].substring(0, 8) : new Date().toLocaleTimeString();
@@ -922,7 +968,18 @@ function initControls() {
         accel_x: 18.2, accel_y: 12.1, accel_z: 23.8,
         latitude: simLat(), longitude: simLon(),
         in_safe_zone: false,
-        trigger_source: "MANUAL_TEST"
+        trigger_source: "MANUAL_TEST",
+        impact_peak_g: 32.4,
+        impact_duration_ms: 120,
+        impact_impulse: 3.4,
+        free_fall_detected: true,
+        free_fall_ms: 220,
+        post_impact_stillness: true,
+        post_impact_std_dev: 1.2,
+        orientation_change_deg: 68,
+        pickup_detected: false,
+        exercise_cadence: false,
+        time_to_stillness_ms: 2000
     }));
 
     document.getElementById('simMotionOnlyFalseAlarm').addEventListener('click', () => runBackendSimulation({
@@ -933,7 +990,18 @@ function initControls() {
         accel_x: 16.0, accel_y: 10.4, accel_z: 23.2,
         latitude: simLat(), longitude: simLon(),
         in_safe_zone: false,
-        trigger_source: "MANUAL_TEST"
+        trigger_source: "MANUAL_TEST",
+        impact_peak_g: 30.1,
+        impact_duration_ms: 850,
+        impact_impulse: 1.2,
+        free_fall_detected: false,
+        free_fall_ms: 0,
+        post_impact_stillness: false,
+        post_impact_std_dev: 9.5,
+        orientation_change_deg: 4,
+        pickup_detected: false,
+        exercise_cadence: false,
+        time_to_stillness_ms: 2000
     }));
 
     document.getElementById('simSafeFall').addEventListener('click', () => runBackendSimulation({
@@ -944,7 +1012,18 @@ function initControls() {
         accel_x: 12.0, accel_y: 8.5, accel_z: 22.1,
         latitude: safeLat(), longitude: safeLon(),
         in_safe_zone: true,
-        trigger_source: "MANUAL_TEST"
+        trigger_source: "MANUAL_TEST",
+        impact_peak_g: 28.4,
+        impact_duration_ms: 140,
+        impact_impulse: 2.8,
+        free_fall_detected: true,
+        free_fall_ms: 180,
+        post_impact_stillness: true,
+        post_impact_std_dev: 1.5,
+        orientation_change_deg: 60,
+        pickup_detected: false,
+        exercise_cadence: false,
+        time_to_stillness_ms: 2000
     }));
 
     document.getElementById('simNormalWalk').addEventListener('click', () => runBackendSimulation({

@@ -48,7 +48,7 @@ A 100% locally hosted, zero-cloud AIoT emergency detection and response system d
 │           │   ├── EmergencyActivity.kt  # Full-screen lockscreen wakeup & WebRTC caller
 │           │   ├── SensorMonitorService.kt # Foreground service reading sensors & GPS
 │           │   ├── sensor/
-│           │   │   ├── FallDetectionEngine.kt # Impact (>25 m/s²) + 2s stillness detector
+│           │   │   ├── FallDetectionEngine.kt # Free-fall + impact + stillness + orientation signature
 │           │   │   └── TelemetryData.kt       # JSON telemetry model
 │           │   ├── webrtc/
 │           │   │   ├── WebRtcClient.kt        # Camera2 capturer, audio, and peer connection
@@ -95,16 +95,18 @@ To strictly adhere to Android 14 (API 34) and Android 15/16 (API 35+) Foreground
 ## 3. openSUSE Host Server Specification
 
 ### AI Decision Engine
-Incoming telemetry packets are evaluated through `EmergencyDecisionAgent`:
+Incoming telemetry is evaluated through `EmergencyDecisionAgent` (fall-signature v2):
 * **True Emergency State**:
-  - G-force exceeds configured threshold (e.g. $> 25.0\text{ m/s}^2$) followed by stillness, **AND** coordinates are outside the designated Safe Zone geofence (or manual trigger).
-  - Outcome: Confidence score 0.92–1.00, executes Linux host audible alarm (`\a` + native audio alert), logs to SQLite, expands live WebRTC call window on dashboard.
+  - The phone must send a confirmed `FALL_TRIGGER` carrying a physical signature (impact peak/duration/impulse, free-fall phase, post-impact stillness, orientation change, pickup check) that scores **≥ 60/100**, **AND** coordinates are outside the designated Safe Zone geofence (or a manual SOS is pressed).
+  - Outcome: Confidence = risk score, executes Linux host audible alarm (`\a` + native audio alert), logs the scored factors to SQLite, expands live WebRTC call window on dashboard. The incident is latched so one fall produces **one** alarm and **one** phone wakeup.
 * **Non-Emergency / Action Withheld (Safe Zone)**:
-  - High impact spike occurs **INSIDE** the designated Safe Zone geofence (Home / Campus).
-  - Outcome: Confidence 0.88, suppresses noisy emergency sirens/call popup, logs to SQLite audit trail as `WITHHELD_SAFE_ZONE`.
-* **Non-Emergency / Action Withheld (Normal Motion)**:
-  - Normal walking motion ($< 25.0\text{ m/s}^2$).
-  - Outcome: Confidence 0.95, continuous real-time chart update, call suppressed.
+  - A scored fall occurs **INSIDE** the designated Safe Zone geofence (Home / Campus).
+  - Outcome: suppresses noisy emergency sirens/call popup, logs to SQLite audit trail as `WITHHELD_SAFE_ZONE`.
+* **Non-Emergency / Action Withheld (Signature/Exercise)**:
+  - Impact without a free-fall phase, a phone picked up after impact, or repeated rhythmic impacts (walking/jogging) are rejected as `WITHHELD_EXERCISE`, `WITHHELD_PICKUP` or `WITHHELD_NO_FALL_SIGNATURE`.
+  - Heart rate alone never triggers an alarm. Demo HR-IMU dataset values are informational; a real HR sensor would only add corroboration to the risk score.
+* **Monitoring**:
+  - Normal motion, or elevated HR without a fall event, is shown live but does not escalate.
 
 ---
 
@@ -145,7 +147,8 @@ source opensuse-server/venv/bin/activate
 python3 opensuse-server/test_telemetry.py
 ```
 Or use the simulation buttons directly on the Admin Dashboard footer:
-- **Simulate Hard Fall (>25 m/s²) Outside Safe Zone**: Triggers instant True Emergency alarm, host siren, and WebRTC call prompt.
-- **Simulate Fall Inside Safe Zone**: Triggers Withheld Action in the audit trail without disrupting the screen.
-- **Simulate Normal Walking**: Verifies live Chart.js accelerometer graph streaming.
+- **Synced Fall (32 m/s²) + High HR**: sends a full fall signature (free-fall + stillness + orientation) and triggers the True Emergency alarm, host siren, and WebRTC call prompt.
+- **Motion/Impact without Fall Signature**: sends an impact with no free-fall, long duration and unstable post-impact motion — withheld as `WITHHELD_NO_FALL_SIGNATURE`.
+- **Safe Zone Fall**: sends a valid fall inside the geofence — withheld as `WITHHELD_SAFE_ZONE` without disrupting the screen.
+- **Simulate Normal Walking**: verifies live Chart.js accelerometer graph streaming.
 - **Heart-rate demo profiles**: The dashboard's **Dataset Profile** selector defaults to `DEMO_REALISTIC_HR`, a 60-second realistic trace with a first high-HR episode at ~9 s and two more irregular episodes at ~31 s and ~47 s (natural ramps and recoveries, different peaks/durations). Choose `TEST_SUSTAINED_HIGH` only when you need an immediately elevated (>128 BPM) signal to test the emergency pipeline.

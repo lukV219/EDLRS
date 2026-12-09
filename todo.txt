@@ -334,18 +334,26 @@ Coordinate if a change requires a new telemetry field or WS message.
 
 4.3 Reasoning engine v2 (P0, L)
 -------------------------------
-Current logic (decision_agent.py evaluate, ~lines 99-267):
-  - motion spike = g_force >= threshold OR type == FALL_TRIGGER
-  - high HR = HR >= threshold
-  - synced = both within 8 s
-  - outside safe zone -> TRUE_EMERGENCY
-Problems:
-  - Jogging/exercise = high HR + motion -> false emergency outside safe zone.
-  - "Motion" is just a G threshold; no fall signature.
-  - Confidence is ad hoc; no explainable risk breakdown.
-  - State is global, not per device.
+STATUS 2026-12-09: core v2 implemented (B1+B2) in decision_agent.py,
+FallDetectionEngine.kt, SensorMonitorService.kt, TelemetryData.kt.
+  - Raw g_force no longer triggers a fall; only phone FALL_TRIGGER or
+    MANUAL_SOS can raise an emergency.
+  - Fall signature features: impact peak/duration/impulse, free-fall,
+    post-impact stillness/stddev, orientation change, pickup, exercise
+    cadence, time-to-stillness.
+  - Explainable risk score 0-100 with `factors` + `fall_features` in the
+    decision dict. HR is corroboration only (demo dataset is not used to gate).
+  - Incident latch: one fall -> one alarm/wakeup; CANCEL resolves it.
+  - State names kept compatible: MONITORING, ELEVATED_HR_WATCH,
+    NON_EMERGENCY_WITHHELD (+ new WITHHELD_EXERCISE/PICKUP/NO_FALL_SIGNATURE/
+    WEAK_SIGNATURE actions), TRUE_EMERGENCY with EMERGENCY_LATCHED.
+  - Safe-zone policy still fully suppresses a fall inside the zone (user choice).
+  - Synthetic tests cover walking, jogging, phone drop, bump, real fall with
+    normal HR, safe zone, latch, cancel, HR-only and late-HR cases.
+Still open: per-device state, jerk/gyro features, DB features_json column,
+SUSPECTED/PENDING_USER confirmation state (Route C), real BLE HR source.
 
-[ ] P0 M  Feature extraction (pure functions, easily testable):
+[~] P0 M  Feature extraction (pure functions, easily testable):
           - impact_peak_g, impact_impulse (area over threshold),
             impact_duration_ms, free_fall_detected, post_impact_stillness,
             orientation_change (if gyro/rotation available),
@@ -353,31 +361,42 @@ Problems:
             hr_delta_from_baseline, hr_trend, hrv_rmssd, hr_recovery,
             activity_label, gps_speed, gps_accuracy, distance_to_safe_zone,
             sensor_quality, time_since_last_fix.
-[ ] P0 M  Risk score 0-100 with sub-scores:
+          DONE: peak, impulse, duration, free-fall, stillness/stddev,
+          orientation, rhythmicity/exercise cadence. OPEN: jerk, gyro,
+          hr_delta/trend/recovery, gps accuracy weighting.
+[~] P0 M  Risk score 0-100 with sub-scores:
           impact_score + stillness_score + vital_score + context_score
           - impact_score: peak/impulse above threshold
           - stillness_score: post-impact immobility
           - vital_score: HR delta/trend/HRV
           - context_score: outside safe zone, no recent exercise pattern
           Expose the breakdown in the decision dict and DB (`features_json`).
-[ ] P0 M  State machine with hysteresis:
+          DONE: deterministic score + factors + fall_features in decision dict.
+          OPEN: dedicated DB features_json column; vital sub-score for real HR.
+[~] P0 M  State machine with hysteresis:
           MONITORING -> WATCH -> SUSPECTED -> EMERGENCY -> RESOLVED
           - WATCH: elevated HR only
           - SUSPECTED: impact or motion + HR sync, awaiting stillness
           - EMERGENCY: impact signature + vitals + context confirmed
           - RESOLVED: admin ack/resolve, cancel, or timeout
           - Debounce/cooldown; never re-fire every packet.
-[ ] P0 M  Exercise false-positive guard:
+          DONE: MONITORING / ELEVATED_HR_WATCH / NON_EMERGENCY_WITHHELD /
+          TRUE_EMERGENCY (latched) / cancel resolve + 180 s expiry.
+          OPEN: SUSPECTED and PENDING_USER (Route C confirmation).
+[x] P0 M  Exercise false-positive guard:
           - Require a fall-like impact signature (free-fall or sharp peak +
             post-impact stillness) OR explicit FALL_TRIGGER from Android.
           - Treat sustained rhythmic motion + elevated HR as EXERCISE/WATCH,
             not EMERGENCY, unless an impact signature is present.
           - Add a test using the HIGH_EXERTION_JOG dataset profile.
-[ ] P0 M  Phone-drop guard:
+[~] P0 M  Phone-drop guard:
           - Impact + stillness is not automatically a fall. Use orientation
             change, impact height estimate (if available), and a short
             "user interaction" grace period. At minimum, document the
             limitation and require a follow-up motion/HR correlation.
+          DONE: orientation change, post-impact stddev/pickup cancel,
+          exercise cadence. OPEN: height estimate; a phone left still on the
+          floor can still look like a fall (documented limitation).
 [ ] P1 M  Safe-zone logic:
           - Per-device safe zone.
           - Use GPS accuracy in the decision (poor accuracy -> lower confidence).

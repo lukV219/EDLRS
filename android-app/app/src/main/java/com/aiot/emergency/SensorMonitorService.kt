@@ -126,14 +126,21 @@ class SensorMonitorService : Service(), SensorEventListener {
     private fun setupFallEngine() {
         fallEngine = FallDetectionEngine(
             impactThreshold = prefs.gforceThreshold,
-            onFallConfirmed = { peakGForce ->
-                Log.w(TAG, "FALL/IMPACT CONFIRMED ON DEVICE: Peak G = $peakGForce m/s² -> Forwarding to Reasoning Agent")
+            onFallConfirmed = { features ->
+                Log.w(
+                    TAG,
+                    "FALL/IMPACT CONFIRMED ON DEVICE: Peak G = ${features.impactPeakG} m/s², " +
+                        "freeFall=${features.freeFallDetected} (${features.freeFallMs}ms), " +
+                        "stillness=${features.postImpactStillness}, " +
+                        "orientation=${"%.0f".format(features.orientationChangeDeg)}° -> Forwarding to Reasoning Agent"
+                )
                 sendFallToReasoningAgent(
-                    peakGForce = peakGForce,
+                    peakGForce = features.impactPeakG,
                     hrSource = "DATASET_SYNC",
                     fakeHrBpm = 0f,
                     isSimulated = false,
-                    forceSafeZone = null
+                    forceSafeZone = null,
+                    features = features
                 )
             }
         )
@@ -238,7 +245,20 @@ class SensorMonitorService : Service(), SensorEventListener {
                     hrSource = "FAKE_TEST_HR",
                     fakeHrBpm = fakeHr,
                     isSimulated = true,
-                    forceSafeZone = forceSafe
+                    forceSafeZone = forceSafe,
+                    features = FallDetectionEngine.FallFeatures(
+                        impactPeakG = simG,
+                        impactDurationMs = 120L,
+                        impactImpulse = 3.2,
+                        freeFallDetected = true,
+                        freeFallMs = 220L,
+                        postImpactStillness = true,
+                        postImpactStdDev = 1.2,
+                        orientationChangeDeg = 65.0,
+                        pickupDetected = false,
+                        exerciseCadence = false,
+                        timeToStillnessMs = 2000L
+                    )
                 )
                 return START_STICKY
             }
@@ -514,7 +534,8 @@ class SensorMonitorService : Service(), SensorEventListener {
         hrSource: String,
         fakeHrBpm: Float,
         isSimulated: Boolean,
-        forceSafeZone: Boolean?
+        forceSafeZone: Boolean?,
+        features: FallDetectionEngine.FallFeatures? = null
     ) {
         val effectiveInSafeZone = forceSafeZone ?: inSafeZone
 
@@ -533,6 +554,17 @@ class SensorMonitorService : Service(), SensorEventListener {
             distanceToSafeZoneM = if (distanceToSafeZone == Float.MAX_VALUE) -1f else distanceToSafeZone,
             safeZoneEnabled = prefs.isSafeZoneEnabled,
             triggerSource = if (isSimulated) "MANUAL_TEST" else "AUTO_SENSOR",
+            impactPeakG = features?.impactPeakG ?: peakGForce,
+            impactDurationMs = features?.impactDurationMs,
+            impactImpulse = features?.impactImpulse,
+            freeFallDetected = features?.freeFallDetected,
+            freeFallMs = features?.freeFallMs,
+            postImpactStillness = features?.postImpactStillness,
+            postImpactStdDev = features?.postImpactStdDev,
+            orientationChangeDeg = features?.orientationChangeDeg,
+            pickupDetected = features?.pickupDetected,
+            exerciseCadence = features?.exerciseCadence,
+            timeToStillnessMs = features?.timeToStillnessMs,
             notes = if (effectiveInSafeZone) "Impact inside Safe Zone" else "Impact outside Safe Zone"
         )
 

@@ -69,6 +69,40 @@ data class TelemetryData(
     @SerializedName("trigger_source")
     val triggerSource: String = "AUTO_SENSOR", // "AUTO_SENSOR" or "MANUAL_TEST"
 
+    // Fall Signature (populated on FALL_TRIGGER only; omitted from normal telemetry)
+    @SerializedName("impact_peak_g")
+    val impactPeakG: Double? = null,
+
+    @SerializedName("impact_duration_ms")
+    val impactDurationMs: Long? = null,
+
+    @SerializedName("impact_impulse")
+    val impactImpulse: Double? = null,
+
+    @SerializedName("free_fall_detected")
+    val freeFallDetected: Boolean? = null,
+
+    @SerializedName("free_fall_ms")
+    val freeFallMs: Long? = null,
+
+    @SerializedName("post_impact_stillness")
+    val postImpactStillness: Boolean? = null,
+
+    @SerializedName("post_impact_std_dev")
+    val postImpactStdDev: Double? = null,
+
+    @SerializedName("orientation_change_deg")
+    val orientationChangeDeg: Double? = null,
+
+    @SerializedName("pickup_detected")
+    val pickupDetected: Boolean? = null,
+
+    @SerializedName("exercise_cadence")
+    val exerciseCadence: Boolean? = null,
+
+    @SerializedName("time_to_stillness_ms")
+    val timeToStillnessMs: Long? = null,
+
     @SerializedName("notes")
     val notes: String = ""
 )
