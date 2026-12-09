@@ -5,15 +5,12 @@ Runs on openSUSE Linux: handles WebSockets, WebRTC signaling, Multimodal AI Deci
 """
 
 import asyncio
-import csv
 import json
 import logging
 import os
-import random
 import socket
 import time
-from collections import deque
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from typing import Any, Dict, List, Optional, Set
 
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
@@ -23,7 +20,8 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from database import init_db, log_telemetry, get_recent_decisions, get_recent_telemetry
-from decision_agent import EmergencyDecisionAgent, LIVE_HR_SOURCE, live_heart_rate
+from decision_agent import EmergencyDecisionAgent
+from hr_dataset import HeartRateDatasetEngine
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("AIoT_Server")
@@ -104,148 +102,11 @@ def get_local_lan_ips() -> List[str]:
     return ips
 
 
-# ----------------- HR-IMU Dataset Engine -----------------
-
-class HeartRateDatasetEngine:
-    """
-    Real-time HR-IMU dataset loader and synchronizer.
-
-    Loads datasets/hr_imu_dataset.csv and streams synchronized BPM, RR-interval,
-    and HRV RMSSD values to fuse with real-time smartphone accelerometer
-    telemetry. Kept in server.py so the host server remains a small, self-contained
-    module set (server + agent + database).
-    """
-
-    def __init__(self, csv_path: str = HR_DATASET_PATH):
-        self.csv_path = csv_path
-        self.scenarios: Dict[str, List[Dict[str, Any]]] = {}
-        # Default to a realistic demo profile: first high-HR episode after ~9 s,
-        # then irregular episodes roughly every 16-22 s (not a tight loop).
-        self.active_scenario: str = "DEMO_REALISTIC_HR"
-        self.sample_cursor: int = 0
-        self.last_advance_time: float = time.time()
-        self.sample_interval_sec: float = 1.0  # advance dataset row every 1.0s
-        self.is_playing: bool = True
-
-        # Rolling history of recent HR values for trend / delta analysis
-        self.recent_bpm: deque = deque(maxlen=30)
-        self.baseline_bpm: float = 72.0
-
-        self._load_csv()
-
-    def _load_csv(self):
-        self.scenarios.clear()
-        if not os.path.exists(self.csv_path):
-            raise FileNotFoundError(f"Heart rate dataset not found at: {self.csv_path}")
-
-        with open(self.csv_path, mode="r", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for row in reader:
-                scenario = row["scenario"].strip()
-                entry = {
-                    "scenario": scenario,
-                    "sample_idx": int(row["sample_idx"]),
-                    "elapsed_sec": float(row["elapsed_sec"]),
-                    "hr_bpm": float(row["hr_bpm"]),
-                    "rr_interval_ms": float(row["rr_interval_ms"]),
-                    "hrv_rmssd_ms": float(row["hrv_rmssd_ms"]),
-                    "imu_ax_g": float(row["imu_ax_g"]),
-                    "imu_ay_g": float(row["imu_ay_g"]),
-                    "imu_az_g": float(row["imu_az_g"]),
-                    "imu_total_ms2": float(row["imu_total_ms2"]),
-                    "activity_label": row["activity_label"].strip(),
-                    "is_emergency_hr": bool(int(row["is_emergency_hr"])),
-                }
-                self.scenarios.setdefault(scenario, []).append(entry)
-
-        if self.active_scenario not in self.scenarios and self.scenarios:
-            self.active_scenario = next(iter(self.scenarios.keys()))
-
-    def list_scenarios(self) -> List[Dict[str, Any]]:
-        summary = []
-        for name, rows in self.scenarios.items():
-            bpms = [r["hr_bpm"] for r in rows]
-            summary.append({
-                "scenario": name,
-                "count": len(rows),
-                "min_bpm": min(bpms),
-                "max_bpm": max(bpms),
-                "avg_bpm": round(sum(bpms) / len(bpms), 1),
-                "sample_label": rows[-1]["activity_label"] if rows else name,
-            })
-        return summary
-
-    def set_scenario(self, scenario_name: str):
-        if scenario_name in self.scenarios:
-            self.active_scenario = scenario_name
-            self.sample_cursor = 0
-            self.last_advance_time = time.time()
-            self.is_playing = True
-            return True
-        return False
-
-    def get_current_sample(self, advance_if_due: bool = True) -> Dict[str, Any]:
-        rows = self.scenarios.get(self.active_scenario, [])
-        if not rows:
-            return {
-                "scenario": "NONE",
-                "hr_bpm": 72.0,
-                "rr_interval_ms": 833.3,
-                "hrv_rmssd_ms": 40.0,
-                "activity_label": "No Dataset",
-                "sample_idx": 0,
-                "total_samples": 0,
-                "hr_source": "DATASET_DEFAULT",
-                "baseline_bpm": self.baseline_bpm,
-                "bpm_delta": 0.0,
-            }
-
-        now = time.time()
-        if advance_if_due and self.is_playing and (now - self.last_advance_time >= self.sample_interval_sec):
-            self.sample_cursor = (self.sample_cursor + 1) % len(rows)
-            self.last_advance_time = now
-
-        row = rows[self.sample_cursor]
-        # Subtle physiological beat-to-beat micro-jitter (+/- 0.8 BPM) so live monitor is realistic
-        jitter = random.uniform(-0.8, 0.8)
-        bpm = round(max(40.0, row["hr_bpm"] + jitter), 1)
-        rr_ms = round(60000.0 / bpm, 1)
-
-        self.recent_bpm.append(bpm)
-        if self.active_scenario in ("BASELINE_REST", "NORMAL_WALKING"):
-            # Slowly adapt personal resting baseline
-            self.baseline_bpm = round(0.95 * self.baseline_bpm + 0.05 * bpm, 1)
-
-        return {
-            "scenario": row["scenario"],
-            "sample_idx": self.sample_cursor + 1,
-            "total_samples": len(rows),
-            "hr_bpm": bpm,
-            "rr_interval_ms": rr_ms,
-            "hrv_rmssd_ms": row["hrv_rmssd_ms"],
-            "activity_label": row["activity_label"],
-            "dataset_imu_ms2": row["imu_total_ms2"],
-            "hr_source": f"HR_IMU_DATASET:{row['scenario']}",
-            "baseline_bpm": self.baseline_bpm,
-            "bpm_delta": round(bpm - self.baseline_bpm, 1),
-        }
-
-    def get_next_full_imu_hr_packet(self, scenario_override: Optional[str] = None) -> Dict[str, Any]:
-        """Returns a full synchronized HR + IMU row from the CSV for dataset replay testing."""
-        target = scenario_override if scenario_override in self.scenarios else self.active_scenario
-        rows = self.scenarios.get(target, [])
-        if not rows:
-            return {}
-        idx = self.sample_cursor % len(rows)
-        self.sample_cursor = (self.sample_cursor + 1) % len(rows)
-        return dict(rows[idx])
-
-
 # Initialize SQLite database
 init_db()
 
 # Initialize HR-IMU Dataset Engine & Multimodal Reasoning Agent
-hr_dataset = HeartRateDatasetEngine()
+hr_dataset = HeartRateDatasetEngine(HR_DATASET_PATH)
 agent = EmergencyDecisionAgent(
     # Safe zone is unset until the dashboard/user configures it (no dummy coords).
     safe_lat=None,
@@ -267,7 +128,10 @@ def current_thresholds() -> Dict[str, float]:
 
 # Active WebSocket connections
 dashboard_sockets: Set[WebSocket] = set()
-android_telemetry_sockets: Set[WebSocket] = set()
+# Ordered by most recent real telemetry, with location scoped to each connected phone.
+android_telemetry_sockets: Dict[WebSocket, Dict] = {}
+playback_changed = asyncio.Event()
+playback_dispatches: Set[asyncio.Task] = set()
 android_signaling_sockets: Set[WebSocket] = set()
 dashboard_signaling_sockets: Set[WebSocket] = set()
 
@@ -275,30 +139,66 @@ dashboard_signaling_sockets: Set[WebSocket] = set()
 latest_telemetry: Dict = {}
 latest_decision: Dict = {}
 latest_webrtc_offer: Optional[str] = None
-last_android_packet_time: float = 0.0
 
 
-async def hr_dataset_heartbeat_loop():
-    """
-    Streams Heart Rate dataset updates to the Web Dashboard every 1.0s when no
-    high-rate Android telemetry has arrived in the last 1.2s, keeping the
-    Heart Rate Monitor graph alive and responsive.
-    """
+def apply_csv_heart_rate(data: Dict, sample: Dict) -> None:
+    data["heart_rate_bpm"] = sample["hr_bpm"] or 0.0
+    data["hrv_rmssd_ms"] = sample["hrv_rmssd_ms"] or 0.0
+    data["hr_source"] = sample["hr_source"]
+
+
+def dispatch_playback_message(coroutine):
+    task = asyncio.create_task(coroutine)
+    playback_dispatches.add(task)
+    task.add_done_callback(playback_dispatches.discard)
+
+
+def play_csv_sample(now: float):
+    """Evaluate one scheduled sample before dispatching network messages."""
+    global latest_decision
+    playback = hr_dataset.advance(now)
+    if playback is None:
+        return
+    if playback.interrupted or playback.looped:
+        # A new lap starts a fresh timer, while an all-high profile stays consumed
+        # until a low sample, missing sample, or playback interruption rearms it.
+        agent.reset_heart_rate(rearm=playback.interrupted)
+
+    target = next(
+        (ws for ws, location in reversed(android_telemetry_sockets.items()) if location),
+        next(reversed(android_telemetry_sockets), None),
+    )
+    data = {"type": "HR_DATASET_SAMPLE", **android_telemetry_sockets.get(target, {})}
+    apply_csv_heart_rate(data, playback.data)
+    decision = agent.evaluate(data, replayed_at=playback.scheduled_at)
+    payload = {"type": "HR_DATASET_TICK", "hr_sample": playback.data}
+    if decision["action"] != "EMERGENCY_LATCHED":
+        latest_decision = decision
+        payload["decision"] = decision
+    if decision["should_wake_android"]:
+        dispatch_playback_message(asyncio.to_thread(agent.trigger_host_audible_alert))
+        if target is not None:
+            dispatch_playback_message(notify_android_wakeup(decision, target))
+    if dashboard_sockets:
+        dispatch_playback_message(broadcast_playback_sample(payload))
+
+
+async def broadcast_playback_sample(payload: Dict):
+    # A stalled dashboard must not delay the next CSV slot or build up a backlog.
+    with suppress(asyncio.TimeoutError):
+        await asyncio.wait_for(broadcast_to_dashboards(payload), timeout=1.0)
+
+
+async def hr_dataset_playback_loop():
     while True:
-        await asyncio.sleep(1.0)
-        try:
-            now = time.time()
-            # If Android is actively streaming at 4Hz, /ws/telemetry handles broadcasts
-            if (now - last_android_packet_time) > 1.2 and dashboard_sockets:
-                hr_sample = hr_dataset.get_current_sample(advance_if_due=True)
-                await broadcast_to_dashboards({
-                    "type": "HR_DATASET_TICK",
-                    "hr_sample": hr_sample,
-                    "android_connected": len(android_telemetry_sockets) > 0,
-                    "thresholds": current_thresholds(),
-                })
-        except Exception as e:
-            logger.debug(f"HR heartbeat tick error: {e}")
+        playback_changed.clear()
+        play_csv_sample(time.monotonic())
+        next_sample_at = hr_dataset.next_sample_at
+        if next_sample_at is None:
+            await playback_changed.wait()
+        else:
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(playback_changed.wait(), max(0, next_sample_at - time.monotonic()))
 
 
 @asynccontextmanager
@@ -317,9 +217,17 @@ async def lifespan(app: FastAPI):
         + "=" * 68 + "\n"
     )
     print(banner, flush=True)
-    task = asyncio.create_task(hr_dataset_heartbeat_loop())
-    yield
-    task.cancel()
+    task = asyncio.create_task(hr_dataset_playback_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+        pending = tuple(playback_dispatches)
+        for dispatch in pending:
+            dispatch.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
 
 
 app = FastAPI(title="AIoT Emergency Response Host Server", lifespan=lifespan)
@@ -363,8 +271,6 @@ class RemoteCommand(BaseModel):
 class SimulationRequest(BaseModel):
     type: str = "FALL_TRIGGER"
     g_force: float = 38.0
-    heart_rate_bpm: float = 148.0
-    hrv_rmssd_ms: float = 11.5
     accel_x: float = 18.2
     accel_y: float = 12.1
     accel_z: float = 23.8
@@ -463,20 +369,21 @@ async def get_dataset_scenarios():
 @app.post("/api/dataset/scenario")
 async def set_dataset_scenario(req: DatasetScenarioRequest):
     """Switch the live Heart Rate dataset stream scenario."""
-    ok = hr_dataset.set_scenario(req.scenario)
-    if req.is_playing is not None:
-        hr_dataset.is_playing = req.is_playing
-    if not ok:
-        return JSONResponse({"status": "error", "message": f"Unknown scenario: {req.scenario}"}, status_code=400)
+    try:
+        changed = hr_dataset.configure(req.scenario, req.is_playing, time.monotonic())
+    except ValueError as exc:
+        return JSONResponse({"status": "error", "message": str(exc)}, status_code=400)
 
-    sample = hr_dataset.get_current_sample(advance_if_due=False)
-    await broadcast_to_dashboards({
-        "type": "HR_DATASET_TICK",
-        "hr_sample": sample,
-        "android_connected": len(android_telemetry_sockets) > 0,
-    })
-    logger.info(f"HR Dataset scenario switched to: {req.scenario} (HR ~ {sample['hr_bpm']} BPM)")
-    return {"status": "ok", "active_scenario": req.scenario, "sample": sample}
+    if changed:
+        agent.reset_heart_rate()
+        playback_changed.set()
+        await broadcast_to_dashboards({
+            "type": "DATASET_CONFIG",
+            "scenario": hr_dataset.active_scenario,
+            "is_playing": hr_dataset.is_playing,
+            "hr_sample": None if hr_dataset.is_playing else hr_dataset.get_current_sample(),
+        })
+    return {"status": "ok", "active_scenario": req.scenario, "sample": hr_dataset.get_current_sample()}
 
 
 @app.post("/api/config/safezone")
@@ -522,7 +429,7 @@ async def run_server_simulation(sim: SimulationRequest):
     global latest_telemetry, latest_decision
     data = sim.model_dump()
     data["device_id"] = "dashboard_sim"
-    data["hr_source"] = "SIMULATION_MODE"
+    apply_csv_heart_rate(data, hr_dataset.get_current_sample())
     _normalize_location(data)
 
     log_telemetry(data)
@@ -534,16 +441,6 @@ async def run_server_simulation(sim: SimulationRequest):
         "type": "LIVE_TELEMETRY",
         "telemetry": data,
         "decision": decision,
-        "hr_sample": {
-            "scenario": "SIMULATION",
-            "hr_bpm": data["heart_rate_bpm"],
-            "rr_interval_ms": round(60000.0 / max(40.0, data["heart_rate_bpm"]), 1),
-            "hrv_rmssd_ms": data["hrv_rmssd_ms"],
-            "baseline_bpm": hr_dataset.baseline_bpm,
-            "bpm_delta": round(data["heart_rate_bpm"] - hr_dataset.baseline_bpm, 1),
-            "activity_label": "Simulated Biometric Spike" if data["heart_rate_bpm"] >= agent.hr_threshold_bpm else "Simulated Normal HR",
-            "hr_source": "SIMULATION_MODE",
-        },
     })
 
     # If simulation triggered TRUE_EMERGENCY and a real phone is connected, optionally alert
@@ -570,18 +467,22 @@ async def send_command(cmd: RemoteCommand):
     return {"status": "dispatched", "recipients": sent_count, "command": cmd.action}
 
 
-async def notify_android_wakeup(decision: Dict):
+async def notify_android_wakeup(decision: Dict, target: Optional[WebSocket] = None):
     """Instructs connected Android clients on /ws/telemetry to wake up EmergencyActivity."""
     payload = json.dumps({
         "type": "AGENT_DECISION",
         "action": "TRIGGER_EMERGENCY_CALL",
+        "synced_hr_bpm": decision["heart_rate_bpm"],
+        "hr_source": decision["hr_source"],
+        "agent_state": decision["state"],
         "decision": decision,
     })
-    for ws in list(android_telemetry_sockets):
+    targets = (target,) if target is not None else tuple(android_telemetry_sockets)
+    for ws in targets:
         try:
             await ws.send_text(payload)
         except Exception:
-            android_telemetry_sockets.discard(ws)
+            android_telemetry_sockets.pop(ws, None)
 
 
 # ----------------- WebSockets: Telemetry & Decision Stream -----------------
@@ -589,64 +490,41 @@ async def notify_android_wakeup(decision: Dict):
 @app.websocket("/ws/telemetry")
 async def ws_telemetry_endpoint(websocket: WebSocket):
     """
-    Receives real-time motion (accelerometer) + GPS (+ optional fake Test Mode HR)
-    from Android. Fuses with live HR-IMU dataset stream when Android uses dataset sync,
-    evaluates through the Multimodal Reasoning Agent, and returns decision + synced BPM.
+    Receives Android motion and GPS, attaches the current CSV sample, and
+    evaluates motion events. CSV playback has its own clock.
     """
     await websocket.accept()
-    android_telemetry_sockets.add(websocket)
+    android_telemetry_sockets[websocket] = {}
     client_host = websocket.client.host if websocket.client else "unknown"
     logger.info(f"Android Client ({client_host}) connected to /ws/telemetry")
 
-    global latest_telemetry, latest_decision, last_android_packet_time
+    global latest_telemetry, latest_decision
     try:
         while True:
             text = await websocket.receive_text()
             data = json.loads(text)
-            last_android_packet_time = time.time()
 
             # Drop dummy/missing coordinates so no fake location reaches the UI.
             _normalize_location(data)
 
-            # Fuse with HR-IMU Dataset unless Android Test Mode sent an explicit fake HR override
-            hr_mode = data.get("hr_source", "DATASET_SYNC")
-            hr_sample = hr_dataset.get_current_sample(advance_if_due=True)
-
-            if hr_mode == LIVE_HR_SOURCE:
-                effective_hr = live_heart_rate(data)
-                data["heart_rate_bpm"] = effective_hr or 0.0
-                data["hrv_rmssd_ms"] = 0.0  # Android's BPM sensor does not measure HRV.
-                hr_sample_for_ui = {
-                    "hr_bpm": effective_hr,
-                    "hr_source": LIVE_HR_SOURCE,
-                    "activity_label": "Android heart-rate sensor",
+            if data.get("type", "TELEMETRY") == "TELEMETRY":
+                android_telemetry_sockets.pop(websocket, None)
+                android_telemetry_sockets[websocket] = {
+                    key: data[key]
+                    for key in ("latitude", "longitude", "has_gps_fix", "in_safe_zone")
+                    if key in data
                 }
-            elif hr_mode == "FAKE_TEST_HR" and float(data.get("heart_rate_bpm", 0.0)) > 0:
-                # Use the Android Test Mode's simulated heart rate
-                effective_hr = float(data["heart_rate_bpm"])
-                hr_sample_for_ui = {
-                    **hr_sample,
-                    "hr_bpm": effective_hr,
-                    "rr_interval_ms": round(60000.0 / max(40.0, effective_hr), 1),
-                    "hr_source": "ANDROID_TEST_MODE",
-                    "activity_label": "Android Test Mode HR",
-                    "bpm_delta": round(effective_hr - hr_dataset.baseline_bpm, 1),
-                }
-            else:
-                # Sync real-time Android motion with the active HR-IMU Dataset stream
-                data["heart_rate_bpm"] = hr_sample["hr_bpm"]
-                data["hrv_rmssd_ms"] = hr_sample["hrv_rmssd_ms"]
-                data["hr_source"] = hr_sample["hr_source"]
-                hr_sample_for_ui = hr_sample
 
+            apply_csv_heart_rate(data, hr_dataset.get_current_sample())
             latest_telemetry = data
 
             # Log fused telemetry
             log_telemetry(data)
 
             # Evaluate through Multimodal AI Reasoning Agent
-            decision = agent.evaluate(data, hr_stream=websocket)
-            latest_decision = decision
+            decision = agent.evaluate(data)
+            if decision["action"] != "EMERGENCY_LATCHED":
+                latest_decision = decision
 
             # Reply back to Android with synced BPM + Reasoning Agent Decision
             ack_payload = {
@@ -665,23 +543,20 @@ async def ws_telemetry_endpoint(websocket: WebSocket):
                 "type": "LIVE_TELEMETRY",
                 "telemetry": data,
                 "decision": decision,
-                "hr_sample": hr_sample_for_ui,
                 "android_connected": True,
                 "client_ip": client_host,
             })
 
     except WebSocketDisconnect:
-        android_telemetry_sockets.discard(websocket)
+        android_telemetry_sockets.pop(websocket, None)
         logger.warning(f"Android Client ({client_host}) disconnected from /ws/telemetry")
         await broadcast_to_dashboards({
             "type": "ANDROID_STATUS",
             "android_connected": len(android_telemetry_sockets) > 0,
         })
     except Exception as e:
-        android_telemetry_sockets.discard(websocket)
+        android_telemetry_sockets.pop(websocket, None)
         logger.error(f"Error in telemetry websocket: {e}")
-    finally:
-        agent.reset_heart_rate(websocket)
 
 
 @app.websocket("/ws/dashboard")
@@ -691,16 +566,13 @@ async def ws_dashboard_endpoint(websocket: WebSocket):
     dashboard_sockets.add(websocket)
     logger.info(f"Admin Dashboard connected to /ws/dashboard. Total clients: {len(dashboard_sockets)}")
 
-    hr_sample = hr_dataset.get_current_sample(advance_if_due=False)
+    hr_sample = hr_dataset.get_current_sample()
     await websocket.send_text(json.dumps({
         "type": "INITIAL_STATE",
         "telemetry": latest_telemetry,
         "decision": latest_decision,
-        "hr_sample": {
-            "hr_bpm": latest_telemetry.get("heart_rate_bpm"),
-            "hr_source": LIVE_HR_SOURCE,
-            "activity_label": "Android heart-rate sensor",
-        } if latest_telemetry.get("hr_source") == LIVE_HR_SOURCE else hr_sample,
+        "hr_sample": hr_sample,
+        "is_playing": hr_dataset.is_playing,
         "thresholds": current_thresholds(),
         "android_connected": len(android_telemetry_sockets) > 0,
         "safe_zone": {

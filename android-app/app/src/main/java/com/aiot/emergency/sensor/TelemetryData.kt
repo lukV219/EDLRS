@@ -32,22 +32,6 @@ data class TelemetryData(
     @SerializedName("accel_z")
     val accelZ: Float = 9.8f,
 
-    // Native BPM or demo data. Timing is present only for a valid native reading.
-    @SerializedName("heart_rate_bpm")
-    val heartRateBpm: Float = 0f,
-
-    @SerializedName("hr_sample_elapsed_ms")
-    val hrSampleElapsedMs: Long? = null,
-
-    @SerializedName("hr_sample_age_ms")
-    val hrSampleAgeMs: Long? = null,
-
-    @SerializedName("hrv_rmssd_ms")
-    val hrvRmssdMs: Float = 32f,
-
-    @SerializedName("hr_source")
-    val hrSource: String = "DATASET_SYNC", // "DATASET_SYNC" or "FAKE_TEST_HR"
-
     // GPS Location (sent at ~1 Hz independent of motion while monitoring is active)
     @SerializedName("has_gps_fix")
     val hasGpsFix: Boolean = false,

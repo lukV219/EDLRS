@@ -11,8 +11,8 @@ A fall is only considered when the phone sends a confirmed fall event
 
 Those features are scored deterministically (0-100). The decision is explicit
 and explainable: every factor that raised or lowered the score is reported.
-Continuous live sensor HR and extreme raw acceleration can also start an
-incident. Demo HR is display-only.
+Sustained HR from server-side CSV playback and extreme raw acceleration can
+also start an incident. Only the playback scheduler advances the HR timer.
 
 The agent also latches one incident at a time, so a single fall produces one
 alarm/wakeup instead of a burst of emergency packets.
@@ -24,7 +24,6 @@ import time
 import uuid
 import subprocess
 from collections import deque
-from dataclasses import dataclass
 from datetime import datetime
 from typing import Dict, Any, Tuple, Optional
 from database import log_decision
@@ -45,51 +44,10 @@ FALL_FEATURE_KEYS = (
     "time_to_stillness_ms",
 )
 
-# HR sources that are synthetic/demo data and must never gate an alert.
-SYNTHETIC_HR_PREFIXES = (
-    "HR_IMU_DATASET",
-    "DATASET_SYNC",
-    "DATASET_DEFAULT",
-    "SIMULATION_MODE",
-    "ANDROID_TEST_MODE",
-    "FAKE_TEST_HR",
-)
-
-
 DEFAULT_IMPACT_THRESHOLD = 35.0
 DEFAULT_EXTREME_IMPACT_THRESHOLD = 60.0
 DEFAULT_HR_THRESHOLD_BPM = 115.0
 DEFAULT_HR_DURATION_SEC = 8.0
-MAX_HR_SAMPLE_AGE_MS = 3000
-LIVE_HR_SOURCE = "ANDROID_HEART_RATE"
-
-
-@dataclass
-class HighHeartRate:
-    start_ms: float
-    last_ms: float
-    first_received: float
-    last_received: float
-    reported: bool = False
-
-
-def live_heart_rate(telemetry: Dict[str, Any]) -> Optional[float]:
-    """Use fresh, positive native sensor readings with a monotonic sample timestamp."""
-    if telemetry.get("hr_source") != LIVE_HR_SOURCE:
-        return None
-    try:
-        bpm = float(telemetry["heart_rate_bpm"])
-        sample_ms = float(telemetry["hr_sample_elapsed_ms"])
-        age_ms = float(telemetry["hr_sample_age_ms"])
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return None
-    if (
-        not math.isfinite(bpm) or bpm <= 0
-        or not math.isfinite(sample_ms) or sample_ms < 0
-        or not 0 <= age_ms < MAX_HR_SAMPLE_AGE_MS
-    ):
-        return None
-    return bpm
 
 
 class EmergencyDecisionAgent:
@@ -112,7 +70,9 @@ class EmergencyDecisionAgent:
         extreme_impact_threshold: float = DEFAULT_EXTREME_IMPACT_THRESHOLD,
         hr_duration_sec: float = DEFAULT_HR_DURATION_SEC,
     ):
-        self.high_heart_rate: Dict[object, HighHeartRate] = {}
+        self.hr_started_at: Optional[float] = None
+        self.hr_last_sample_at: Optional[float] = None
+        self.hr_reported = False
         self.configure_thresholds(impact_threshold, extreme_impact_threshold, hr_threshold_bpm, hr_duration_sec)
         self.sync_window_sec = sync_window_sec
         self.safe_lat = safe_lat
@@ -143,42 +103,30 @@ class EmergencyDecisionAgent:
             raise ValueError("Extreme impact threshold must exceed the positive ordinary impact threshold.")
         if not (math.isfinite(bpm) and bpm > 0 and 5 <= duration <= 10):
             raise ValueError("Enter a positive heart-rate threshold and a duration from 5 to 10 seconds.")
-        if self.high_heart_rate and (bpm, duration) != (self.hr_threshold_bpm, self.hr_duration_sec):
-            self.high_heart_rate.clear()
+        if self.hr_started_at is not None and (bpm, duration) != (self.hr_threshold_bpm, self.hr_duration_sec):
+            self.reset_heart_rate(rearm=False)
         self.impact_threshold = impact
         self.extreme_impact_threshold = extreme
         self.hr_threshold_bpm = bpm
         self.hr_duration_sec = duration
 
-    def reset_heart_rate(self, stream: object) -> None:
-        self.high_heart_rate.pop(stream, None)
+    def reset_heart_rate(self, *, rearm: bool = True) -> None:
+        self.hr_started_at = None
+        if rearm:
+            self.hr_reported = False
 
-    def _track_high_heart_rate(self, telemetry: Dict[str, Any], stream: object) -> Optional[HighHeartRate]:
-        bpm = live_heart_rate(telemetry)
-        if bpm is None or bpm < self.hr_threshold_bpm:
-            self.reset_heart_rate(stream)
+    def _track_high_heart_rate(self, bpm: float, scheduled_at: float) -> Optional[float]:
+        if self.hr_last_sample_at is not None and scheduled_at <= self.hr_last_sample_at:
             return None
-        sample_ms = float(telemetry["hr_sample_elapsed_ms"])
-        now = time.monotonic()
-        run = self.high_heart_rate.get(stream)
-        if (
-            run is None or sample_ms < run.last_ms
-            or sample_ms - run.last_ms >= MAX_HR_SAMPLE_AGE_MS
-            or (now - run.last_received) * 1000 >= MAX_HR_SAMPLE_AGE_MS
-        ):
-            self.high_heart_rate[stream] = HighHeartRate(start_ms=sample_ms, last_ms=sample_ms, first_received=now, last_received=now)
+        self.hr_last_sample_at = scheduled_at
+        if not math.isfinite(bpm) or bpm <= 0 or bpm < self.hr_threshold_bpm:
+            self.reset_heart_rate()
             return None
-        if sample_ms == run.last_ms:
-            return None  # Retransmitting the same sensor reading cannot advance the timer.
-        run.last_ms = sample_ms
-        run.last_received = now
-        # A burst of queued packets must not stand in for a live observation window.
-        if (
-            not run.reported
-            and run.last_ms - run.start_ms >= self.hr_duration_sec * 1000
-            and now - run.first_received >= self.hr_duration_sec
-        ):
-            return run
+        if self.hr_started_at is None:
+            self.hr_started_at = scheduled_at
+        elapsed = scheduled_at - self.hr_started_at
+        if not self.hr_reported and elapsed >= self.hr_duration_sec:
+            return elapsed
         return None
 
     # ------------------------------------------------------------------
@@ -294,11 +242,6 @@ class EmergencyDecisionAgent:
             if lowered in ("false", "0", "no", "off"):
                 return False
         return None
-
-    @staticmethod
-    def _is_synthetic_hr(hr_source: str) -> bool:
-        source = (hr_source or "").upper()
-        return any(source.startswith(prefix) for prefix in SYNTHETIC_HR_PREFIXES)
 
     def _record_motion_spike(self, now_epoch: float, g_force: float) -> None:
         if g_force < self.impact_threshold:
@@ -443,7 +386,7 @@ class EmergencyDecisionAgent:
     # ------------------------------------------------------------------
     # Main evaluation
     # ------------------------------------------------------------------
-    def evaluate(self, telemetry: Dict[str, Any], hr_stream: object = None) -> Dict[str, Any]:
+    def evaluate(self, telemetry: Dict[str, Any], *, replayed_at: Optional[float] = None) -> Dict[str, Any]:
         """
         Evaluate one telemetry packet or fall event.
 
@@ -459,8 +402,9 @@ class EmergencyDecisionAgent:
         event_type = telemetry.get("type", "TELEMETRY")
         g_force = self._as_float(telemetry.get("g_force"), 9.8)
         g_force = 9.8 if g_force is None else g_force
-        heart_rate_bpm = self._as_float(telemetry.get("heart_rate_bpm"), 72.0)
-        heart_rate_bpm = 72.0 if heart_rate_bpm is None else heart_rate_bpm
+        heart_rate_bpm = self._as_float(telemetry.get("heart_rate_bpm"), 0.0)
+        if not math.isfinite(heart_rate_bpm):
+            heart_rate_bpm = 0.0
         hrv_rmssd = self._as_float(telemetry.get("hrv_rmssd_ms"), 35.0)
         hrv_rmssd = 35.0 if hrv_rmssd is None else hrv_rmssd
         hr_source = str(telemetry.get("hr_source", "HR_IMU_DATASET"))
@@ -479,18 +423,17 @@ class EmergencyDecisionAgent:
         else:
             effective_safe_zone = in_safe_zone_flag or inside_safe_zone
 
-        high_hr_run = None
+        high_hr_elapsed = None
         extreme_peak = None
-        if event_type == "TELEMETRY":
-            stream = hr_stream if hr_stream is not None else telemetry.get("device_id", "default")
-            high_hr_run = self._track_high_heart_rate(telemetry, stream)
-            if trigger_source == "AUTO_SENSOR":
+        if replayed_at is not None:
+            high_hr_elapsed = self._track_high_heart_rate(heart_rate_bpm, replayed_at)
+        else:
+            if event_type == "TELEMETRY" and trigger_source == "AUTO_SENSOR":
                 peak = self._as_float(telemetry.get("acceleration_peak_mps2"), g_force)
                 if math.isfinite(peak) and peak >= self.extreme_impact_threshold:
                     extreme_peak = peak
+            self._record_motion_spike(now_epoch, g_force)
 
-        # Preserve motion cadence and the elevated HR watch for fall evaluation.
-        self._record_motion_spike(now_epoch, g_force)
         hr_triggered_now = heart_rate_bpm >= self.hr_threshold_bpm
         if hr_triggered_now:
             self.last_high_hr_ts = now_epoch
@@ -501,7 +444,7 @@ class EmergencyDecisionAgent:
         exercise_cadence = self._is_rhythmic_exercise(now_epoch) or (
             self._as_bool(telemetry.get("exercise_cadence")) is True
         )
-        hr_used_for_decision = not self._is_synthetic_hr(hr_source)
+        hr_used_for_decision = replayed_at is not None and heart_rate_bpm > 0
 
         should_wake_android = False
         should_log_db = False
@@ -510,8 +453,8 @@ class EmergencyDecisionAgent:
         features: Dict[str, Any] = {}
         active_incident = self._incident_still_valid(now_epoch)
         incident_id = self.incident_id
-        if active_incident and high_hr_run:
-            high_hr_run.reported = True
+        if active_incident and high_hr_elapsed is not None:
+            self.hr_reported = True
 
         # Explicit user cancel ends the current incident.
         if event_type in ("CANCEL_ALERT", "CANCEL_EMERGENCY"):
@@ -549,14 +492,16 @@ class EmergencyDecisionAgent:
                 f"holding the emergency state until the user cancels."
             )
 
-        elif extreme_peak is not None or high_hr_run is not None:
+        elif extreme_peak is not None or high_hr_elapsed is not None:
             reasons = []
             if extreme_peak is not None:
                 g_force = extreme_peak
                 reasons.append(f"Extreme impact ({extreme_peak:.1f} m/s² ≥ {self.extreme_impact_threshold:g} m/s²)")
-            if high_hr_run is not None:
-                elapsed = (high_hr_run.last_ms - high_hr_run.start_ms) / 1000
-                reasons.append(f"Sustained heart rate ({heart_rate_bpm:.1f} BPM ≥ {self.hr_threshold_bpm:g} BPM for {elapsed:.1f} s)")
+            if high_hr_elapsed is not None:
+                reasons.append(
+                    f"SUSTAINED_HIGH_HR: CSV heart rate ({heart_rate_bpm:.1f} BPM ≥ {self.hr_threshold_bpm:g} BPM "
+                    f"for {high_hr_elapsed:.1f} s, {hr_source})"
+                )
             reasoning = " and ".join(reasons)
             if effective_safe_zone and self.enable_safe_zone:
                 state = "NON_EMERGENCY_WITHHELD"
@@ -565,8 +510,8 @@ class EmergencyDecisionAgent:
                 should_log_db = (now_epoch - self.last_logged_non_emergency_ts) > 2.0
                 reasoning += ". Inside Safe Zone. Alarm withheld per Safe Zone policy."
             else:
-                if high_hr_run is not None:
-                    high_hr_run.reported = True
+                if high_hr_elapsed is not None:
+                    self.hr_reported = True
                 trigger = "EXTREME_IMPACT" if extreme_peak is not None else "SUSTAINED_HIGH_HR"
                 incident_id = self._latch_incident(now_epoch, trigger)
                 state = "TRUE_EMERGENCY"
@@ -624,8 +569,7 @@ class EmergencyDecisionAgent:
                     f"free-fall={features.get('free_fall_detected')}, "
                     f"stillness={features.get('post_impact_stillness')}, "
                     f"orientation={features.get('orientation_change_deg')}°. "
-                    f"Factors: {factor_text}. HR {heart_rate_bpm:.0f} BPM "
-                    f"({'real sensor' if hr_used_for_decision else 'demo/not used'})."
+                    f"Factors: {factor_text}. CSV heart rate {heart_rate_bpm:.0f} BPM is informational for falls."
                 )
             else:
                 if features.get("pickup_detected") is True:
@@ -656,7 +600,7 @@ class EmergencyDecisionAgent:
             should_log_db = (now_epoch - self.last_logged_non_emergency_ts) > 4.0
             reasoning = (
                 f"Elevated Heart Rate ({heart_rate_bpm:.0f} BPM ≥ {self.hr_threshold_bpm:.0f}) "
-                f"with rhythmic exercise motion. Monitoring for a sustained live reading."
+                f"with rhythmic exercise motion. Monitoring the CSV playback duration."
             )
 
         elif hr_triggered_now:
@@ -666,7 +610,7 @@ class EmergencyDecisionAgent:
             should_log_db = (now_epoch - self.last_logged_non_emergency_ts) > 4.0
             reasoning = (
                 f"Elevated Heart Rate detected ({heart_rate_bpm:.0f} BPM ≥ "
-                f"{self.hr_threshold_bpm:.0f} BPM, {hr_source}). Monitoring for a sustained live reading."
+                f"{self.hr_threshold_bpm:.0f} BPM, {hr_source}). Monitoring the CSV playback duration."
             )
 
         else:
@@ -678,7 +622,7 @@ class EmergencyDecisionAgent:
                 f"No fall event; alarm stays off."
             )
 
-        if should_wake_android:
+        if should_wake_android and replayed_at is None:
             self.trigger_host_audible_alert()
 
         if should_log_db and state != "TRUE_EMERGENCY":

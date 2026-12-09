@@ -240,7 +240,7 @@
                         android:id="@+id/tvAgentReasoningSummary"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Automatic alerts use a confirmed fall, extreme impact, or sustained heart rate from a live sensor."
+                        android:text="Automatic alerts use a confirmed fall, extreme impact, or sustained heart rate from server CSV playback."
                         android:textColor="@color/text_muted"
                         android:textSize="11sp"
                         android:layout_marginTop="3dp" />
@@ -598,7 +598,7 @@
                 </LinearLayout>
             </com.google.android.material.card.MaterialCardView>
 
-            <!-- Card 4: Test Mode Lab (with Fake Heart Rate Simulator) -->
+            <!-- Card 4: Test Mode Lab -->
             <com.google.android.material.card.MaterialCardView
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -617,61 +617,19 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="4. Test Mode (Fake Heart Rate + Motion Sync)"
+                        android:text="4. Test Mode (Fall and SOS)"
                         android:textColor="@color/hr_rose"
                         android:textSize="14sp"
                         android:textStyle="bold"
                         android:layout_marginBottom="6dp" />
 
                     <TextView
-                        android:id="@+id/tvFakeHrLabel"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Fake Test Heart Rate: 145 BPM (ELEVATED)"
+                        android:text="Heart rate follows the CSV profile selected on the dashboard."
                         android:textColor="@color/on_surface"
                         android:textSize="13sp"
-                        android:textStyle="bold"
-                        android:layout_marginTop="4dp" />
-
-                    <SeekBar
-                        android:id="@+id/seekFakeHr"
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:max="130"
-                        android:progress="95"
-                        android:layout_marginTop="6dp"
-                        android:layout_marginBottom="8dp" />
-
-                    <LinearLayout
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:orientation="horizontal"
-                        android:layout_marginBottom="10dp">
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnFakeHrNormal"
-                            android:layout_width="0dp"
-                            android:layout_height="40dp"
-                            android:layout_weight="1"
-                            android:layout_marginEnd="6dp"
-                            android:text="Set 72 BPM (Normal)"
-                            android:textSize="11sp"
-                            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-                            android:textColor="@color/safe_green"
-                            app:strokeColor="@color/safe_green" />
-
-                        <com.google.android.material.button.MaterialButton
-                            android:id="@+id/btnFakeHrHigh"
-                            android:layout_width="0dp"
-                            android:layout_height="40dp"
-                            android:layout_weight="1"
-                            android:layout_marginStart="6dp"
-                            android:text="Set 150 BPM (Critical)"
-                            android:textSize="11sp"
-                            style="@style/Widget.MaterialComponents.Button.OutlinedButton"
-                            android:textColor="@color/hr_rose"
-                            app:strokeColor="@color/hr_rose" />
-                    </LinearLayout>
+                        android:layout_marginBottom="10dp" />
 
                     <com.google.android.material.button.MaterialButton
                         android:id="@+id/btnTestEmergency"

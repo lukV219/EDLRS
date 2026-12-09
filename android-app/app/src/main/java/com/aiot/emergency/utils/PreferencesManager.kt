@@ -25,7 +25,6 @@ class PreferencesManager(context: Context) {
         private const val KEY_EXTREME_THRESHOLD = "key_extreme_threshold"
         private const val KEY_HR_DURATION = "key_hr_duration"
         private const val KEY_HR_THRESHOLD = "key_hr_threshold"
-        private const val KEY_FAKE_TEST_HR = "key_fake_test_hr"
 
         const val DEFAULT_SERVER_IP = "192.168.1.100"
         const val DEFAULT_SERVER_PORT = 8000
@@ -37,7 +36,6 @@ class PreferencesManager(context: Context) {
         const val DEFAULT_EXTREME_THRESHOLD = 60.0f
         const val DEFAULT_HR_DURATION_SEC = 8.0f
         const val DEFAULT_HR_THRESHOLD = 115.0f
-        const val DEFAULT_FAKE_TEST_HR = 145
     }
 
     init {
@@ -113,10 +111,6 @@ class PreferencesManager(context: Context) {
     var hrThresholdBpm: Float
         get() = prefs.getFloat(KEY_HR_THRESHOLD, DEFAULT_HR_THRESHOLD)
         set(value) = prefs.edit().putFloat(KEY_HR_THRESHOLD, value).apply()
-
-    var fakeTestHrBpm: Int
-        get() = prefs.getInt(KEY_FAKE_TEST_HR, DEFAULT_FAKE_TEST_HR)
-        set(value) = prefs.edit().putInt(KEY_FAKE_TEST_HR, value).apply()
 
     fun getDeviceId(): String {
         val model = Build.MODEL?.replace(" ", "_") ?: "Android"

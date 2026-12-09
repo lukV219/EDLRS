@@ -59,14 +59,12 @@ async def main():
             await asyncio.sleep(0.3)
 
         # 2. Sudden Motion Spike + Normal HR (False Alarm Test)
-        print("\n[2] Testing Motion Spike (30.5 m/s²) + Normal HR (74 BPM)...")
+        print("\n[2] Testing Motion Spike (30.5 m/s²) with the active CSV profile...")
         reply = await send_and_read(ws, {
             "type": "FALL_TRIGGER",
             "timestamp": int(time.time() * 1000),
             "device_id": "cli_test_android",
             "g_force": 30.5,
-            "heart_rate_bpm": 74.0,
-            "hr_source": "FAKE_TEST_HR",
             "latitude": 37.7855,
             "longitude": -122.4010,
             "in_safe_zone": False,
@@ -78,15 +76,12 @@ async def main():
         await asyncio.sleep(0.5)
 
         # 3. Confirmed Fall Outside Safe Zone (True Emergency!)
-        print("\n[3] Testing Fall (38 m/s²) + Normal HR (72 BPM) Outside Safe Zone...")
+        print("\n[3] Testing Fall (38 m/s²) with the active CSV profile Outside Safe Zone...")
         reply = await send_and_read(ws, {
             "type": "FALL_TRIGGER",
             "timestamp": int(time.time() * 1000),
             "device_id": "cli_test_android",
             "g_force": 38.0,
-            "heart_rate_bpm": 72.0,
-            "hrv_rmssd_ms": 10.2,
-            "hr_source": "FAKE_TEST_HR",
             "latitude": 37.7855,
             "longitude": -122.4010,
             "in_safe_zone": False,

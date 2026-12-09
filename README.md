@@ -143,7 +143,7 @@ Open your browser to: **`http://localhost:8000`**
 
 Configure the thresholds on the dashboard or use **Apply & Sync Thresholds to Server** on Android. The defaults are 35 m/s² for ordinary fall verification, 60 m/s² for an independent extreme-impact alert, and 115 BPM for 8 seconds for a sustained heart-rate alert. The heart-rate duration accepts 5–10 seconds. Acceleration thresholds use the raw sensor magnitude, including gravity. Android sends the maximum sampled between telemetry packets so the server can evaluate short impacts.
 
-Live heart-rate alerts require a permitted Android heart-rate sensor. Loss of contact, an unavailable or stale reading, or a reading below the threshold resets the timer. Readings become stale after 3 seconds. Dataset profiles and test-mode BPM are available for display and fall demonstrations. Safe Zones suppress automatic alerts, and manual SOS bypasses the Safe Zone.
+The server uses `opensuse-server/datasets/hr_imu_dataset.csv` for the displayed heart rate and sustained heart-rate alerts. The timer resets on a below-threshold or missing reading, a playback interruption, a profile change, or a new loop. A connected Android client receives the emergency signal even without a hardware heart-rate sensor. Safe Zones suppress automatic alerts, and manual SOS bypasses the Safe Zone.
 
 ### Step 3: Simulation & Testing
 You can simulate client events right from the terminal on openSUSE:
@@ -157,4 +157,4 @@ Or use the simulation buttons directly on the Admin Dashboard footer:
 - **Motion/Impact without Fall Signature**: sends an impact with no free-fall, long duration and unstable post-impact motion — withheld as `WITHHELD_NO_FALL_SIGNATURE`.
 - **Safe Zone Fall**: sends a valid fall inside the geofence — withheld as `WITHHELD_SAFE_ZONE` without disrupting the screen.
 - **Simulate Normal Walking**: verifies live Chart.js accelerometer graph streaming.
-- **Heart-rate demo profiles**: The dashboard's **Dataset Profile** selector defaults to `DEMO_REALISTIC_HR`, a 60-second realistic trace with a first high-HR episode at ~9 s and two more irregular episodes at ~31 s and ~47 s (natural ramps and recoveries, different peaks/durations). Choose `TEST_SUSTAINED_HIGH` to show an immediately elevated (>128 BPM) demo trace.
+- **CSV heart-rate profiles**. Select `TEST_SUSTAINED_HIGH` in **Dataset Profile** and start playback while Android monitoring is connected and outside an enabled Safe Zone. The profile stays above 115 BPM from 0 through 11 seconds, so it can test any duration from 5 to 10 seconds. Its recovery sample clears the high-heart-rate condition for a future incident.

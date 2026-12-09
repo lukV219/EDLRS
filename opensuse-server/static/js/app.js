@@ -491,6 +491,7 @@ function initWebSockets() {
 function updateHeartRateUI(hr) {
     if (!hr) return;
     const bpm = Number(hr.hr_bpm);
+    document.getElementById('hrSourceLabel').innerText = hr.scenario || hr.hr_source || '—';
     if (!Number.isFinite(bpm) || bpm <= 0) {
         for (const id of ['chipHrBpm', 'hrBigBpm', 'hrDelta', 'hrRrInterval', 'hrvRmssd', 'fusionHrVal']) {
             document.getElementById(id).innerText = '—';
@@ -499,7 +500,6 @@ function updateHeartRateUI(hr) {
         document.getElementById('hrBigBpm').className = 'hr-big-num';
         document.getElementById('nodeHr').className = 'fusion-node';
         document.getElementById('fusionHrStatus').innerText = 'HR UNAVAILABLE';
-        document.getElementById('hrSourceLabel').innerText = hr.hr_source || '—';
         document.getElementById('datasetActivityLabel').innerText = hr.activity_label || '';
         updateHrChart(null);
         return;
@@ -520,7 +520,6 @@ function updateHeartRateUI(hr) {
     document.getElementById('hrRrInterval').innerText = `${(hr.rr_interval_ms || (60000 / bpm)).toFixed(0)} ms`;
     document.getElementById('hrvRmssd').innerText = Number.isFinite(hr.hrv_rmssd_ms)
         ? `${hr.hrv_rmssd_ms.toFixed(1)} ms` : '—';
-    document.getElementById('hrSourceLabel').innerText = (hr.hr_source || 'DATASET').replace('HR_IMU_DATASET:', '');
 
     if (hr.activity_label) {
         document.getElementById('datasetActivityLabel').innerText =
@@ -552,12 +551,24 @@ function setAndroidConnectionStatus(connected, deviceId, clientIp) {
     }
 }
 
+function showDatasetPlaybackState(scenario, playing) {
+    if (scenario) document.getElementById('datasetScenarioSelect').value = scenario;
+    isDatasetPlaying = playing;
+    document.getElementById('btnToggleDatasetPlay').innerHTML = playing
+        ? '<i class="fa-solid fa-pause"></i> Pause'
+        : '<i class="fa-solid fa-play"></i> Play';
+}
+
 function handleDashboardMessage(msg) {
+    if (msg.type === "DATASET_CONFIG") {
+        showDatasetPlaybackState(msg.scenario, msg.is_playing);
+        if (msg.hr_sample) updateHeartRateUI(msg.hr_sample);
+        return;
+    }
+
     if (msg.type === "HR_DATASET_TICK") {
         updateHeartRateUI(msg.hr_sample);
-        if (msg.android_connected !== undefined) {
-            setAndroidConnectionStatus(msg.android_connected);
-        }
+        if (msg.decision) handleAgentDecision(msg.decision);
         return;
     }
 
@@ -586,7 +597,10 @@ function handleDashboardMessage(msg) {
         const d = msg.decision || {};
         const hr = msg.hr_sample;
 
-        if (msg.type === "INITIAL_STATE" && msg.thresholds) applyThresholds(msg.thresholds);
+        if (msg.type === "INITIAL_STATE") {
+            if (msg.thresholds) applyThresholds(msg.thresholds);
+            if (msg.is_playing !== undefined) showDatasetPlaybackState(hr?.scenario, msg.is_playing);
+        }
 
         if (msg.type === "INITIAL_STATE" && msg.safe_zone) {
             applySafeZoneConfig(msg.safe_zone);
@@ -599,15 +613,7 @@ function handleDashboardMessage(msg) {
             setAndroidConnectionStatus(true, t.device_id, msg.client_ip);
         }
 
-        if (hr) {
-            updateHeartRateUI(hr);
-        } else if (t.heart_rate_bpm) {
-            updateHeartRateUI({
-                hr_bpm: t.heart_rate_bpm,
-                hrv_rmssd_ms: t.hrv_rmssd_ms || 30.0,
-                hr_source: t.hr_source || 'TELEMETRY',
-            });
-        }
+        if (hr) updateHeartRateUI(hr);
 
         if (t.g_force !== undefined) {
             const gForce = Number(t.g_force);
@@ -728,7 +734,7 @@ function handleAgentDecision(d) {
             stateText.innerText = `ELEVATED HR WATCH`;
             nodeAgent.className = 'fusion-node fusion-result';
             agentVal.innerText = 'HR WATCH';
-            agentSub.innerText = 'Monitoring heart-rate duration';
+            agentSub.innerText = 'Monitoring CSV heart-rate duration';
         }
         appendLiveDecision(d);
 
@@ -1012,10 +1018,7 @@ function initControls() {
 
     // Play/Pause dataset stream
     document.getElementById('btnToggleDatasetPlay').addEventListener('click', async () => {
-        isDatasetPlaying = !isDatasetPlaying;
-        document.getElementById('btnToggleDatasetPlay').innerHTML = isDatasetPlaying
-            ? '<i class="fa-solid fa-pause"></i> Pause'
-            : '<i class="fa-solid fa-play"></i> Play';
+        showDatasetPlaybackState(scenarioSel.value, !isDatasetPlaying);
         await fetch('/api/dataset/scenario', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -1078,8 +1081,6 @@ function initControls() {
     document.getElementById('simSyncedEmergency').addEventListener('click', () => runBackendSimulation({
         type: "FALL_TRIGGER",
         g_force: 38.0,
-        heart_rate_bpm: 148.0,
-        hrv_rmssd_ms: 10.5,
         accel_x: 18.2, accel_y: 12.1, accel_z: 23.8,
         latitude: simLat(), longitude: simLon(),
         in_safe_zone: false,
@@ -1100,8 +1101,6 @@ function initControls() {
     document.getElementById('simMotionOnlyFalseAlarm').addEventListener('click', () => runBackendSimulation({
         type: "FALL_TRIGGER",
         g_force: 30.1,
-        heart_rate_bpm: 74.0,
-        hrv_rmssd_ms: 38.2,
         accel_x: 16.0, accel_y: 10.4, accel_z: 23.2,
         latitude: simLat(), longitude: simLon(),
         in_safe_zone: false,
@@ -1122,8 +1121,6 @@ function initControls() {
     document.getElementById('simSafeFall').addEventListener('click', () => runBackendSimulation({
         type: "FALL_TRIGGER",
         g_force: 28.4,
-        heart_rate_bpm: 142.0,
-        hrv_rmssd_ms: 12.1,
         accel_x: 12.0, accel_y: 8.5, accel_z: 22.1,
         latitude: safeLat(), longitude: safeLon(),
         in_safe_zone: true,
@@ -1144,8 +1141,6 @@ function initControls() {
     document.getElementById('simNormalWalk').addEventListener('click', () => runBackendSimulation({
         type: "TELEMETRY",
         g_force: 11.2,
-        heart_rate_bpm: 84.0,
-        hrv_rmssd_ms: 33.0,
         accel_x: 1.2, accel_y: 2.1, accel_z: 10.8,
         latitude: simLat(), longitude: simLon(),
         in_safe_zone: true,

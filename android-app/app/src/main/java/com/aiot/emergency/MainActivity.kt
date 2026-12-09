@@ -6,11 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
-import android.hardware.Sensor
-import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
-import android.widget.SeekBar
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -34,7 +31,7 @@ import java.util.concurrent.TimeUnit
  * - Configurable acceleration and heart-rate thresholds
  * - Safe Zone GPS geofence setup
  * - Foreground service lifecycle
- * - Test Mode Lab with Fake Heart Rate simulator
+ * - Fall and SOS test controls
  */
 class MainActivity : AppCompatActivity() {
 
@@ -62,10 +59,10 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        val allGranted = requiredPermissions.none { results[it] == false }
-        if (results.values.all { it }) {
+        val allGranted = results.values.all { it }
+        if (allGranted) {
             Toast.makeText(this, "All permissions granted.", Toast.LENGTH_SHORT).show()
-        } else if (!allGranted) {
+        } else {
             Toast.makeText(
                 this,
                 "Warning: Location, Camera, Audio, and Notification permissions are required.",
@@ -176,11 +173,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkAndRequestPermissions() {
-        val hasHeartRateSensor = getSystemService(SensorManager::class.java)
-            ?.getDefaultSensor(Sensor.TYPE_HEART_RATE) != null
-        val permissions = if (hasHeartRateSensor) requiredPermissions + Manifest.permission.BODY_SENSORS
-            else requiredPermissions
-        val missingPermissions = permissions.filter {
+        val missingPermissions = requiredPermissions.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missingPermissions.isNotEmpty()) {
@@ -199,19 +192,6 @@ class MainActivity : AppCompatActivity() {
         binding.etHrThreshold.setText(prefs.hrThresholdBpm.toString())
         binding.etExtremeThreshold.setText(prefs.extremeThreshold.toString())
         binding.etHrDuration.setText(prefs.hrDurationSec.toString())
-
-        val fakeHr = prefs.fakeTestHrBpm.coerceIn(50, 180)
-        binding.seekFakeHr.progress = fakeHr - 50
-        updateFakeHrLabel(fakeHr)
-    }
-
-    private fun updateFakeHrLabel(bpm: Int) {
-        val hrThresh = binding.etHrThreshold.text.toString().toFloatOrNull() ?: prefs.hrThresholdBpm
-        val isHigh = bpm >= hrThresh
-        binding.tvFakeHrLabel.text = "Fake Test Heart Rate: $bpm BPM (${if (isHigh) "ELEVATED / CRITICAL" else "NORMAL"})"
-        binding.tvFakeHrLabel.setTextColor(
-            ContextCompat.getColor(this, if (isHigh) R.color.hr_rose else R.color.safe_green)
-        )
     }
 
     private fun updateConnectionChip(connected: Boolean) {
@@ -254,29 +234,6 @@ class MainActivity : AppCompatActivity() {
         // Start / Stop Foreground Service
         binding.btnToggleService.setOnClickListener {
             toggleBackgroundService()
-        }
-
-        // Fake Heart Rate SeekBar (50..180 BPM)
-        binding.seekFakeHr.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val bpm = 50 + progress
-                prefs.fakeTestHrBpm = bpm
-                updateFakeHrLabel(bpm)
-            }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-        })
-
-        binding.btnFakeHrNormal.setOnClickListener {
-            binding.seekFakeHr.progress = 72 - 50
-            prefs.fakeTestHrBpm = 72
-            updateFakeHrLabel(72)
-        }
-
-        binding.btnFakeHrHigh.setOnClickListener {
-            binding.seekFakeHr.progress = 150 - 50
-            prefs.fakeTestHrBpm = 150
-            updateFakeHrLabel(150)
         }
 
         // Test Mode Buttons
@@ -438,12 +395,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun triggerSimulatedFall(isInsideSafeZone: Boolean) {
         saveAllSettings()
-        val fakeHr = (50 + binding.seekFakeHr.progress).toFloat()
 
         val simulatedImpact = SensorMonitorService.SIMULATED_FALL_MPS2
         val serviceIntent = Intent(this, SensorMonitorService::class.java).apply {
             action = SensorMonitorService.ACTION_SIMULATE_WITH_HR
-            putExtra(SensorMonitorService.EXTRA_FAKE_HR, fakeHr)
             putExtra(SensorMonitorService.EXTRA_FORCE_SAFE_ZONE, isInsideSafeZone)
             putExtra(SensorMonitorService.EXTRA_GFORCE, simulatedImpact)
         }
@@ -456,21 +411,19 @@ class MainActivity : AppCompatActivity() {
 
         isServiceRunning = true
         binding.btnToggleService.text = getString(R.string.stop_service)
-        binding.tvSystemStatus.text = "Sent Fall ($simulatedImpact m/s²) + Fake HR (${fakeHr.toInt()} BPM) to Reasoning Agent"
+        binding.tvSystemStatus.text = "Sent Fall ($simulatedImpact m/s²) to Reasoning Agent"
 
         Toast.makeText(
             this,
-            "Dispatched Fall + ${fakeHr.toInt()} BPM to openSUSE Reasoning Agent",
+            "Dispatched simulated fall to openSUSE Reasoning Agent",
             Toast.LENGTH_SHORT
         ).show()
     }
 
     private fun triggerDirectSos() {
         saveAllSettings()
-        val fakeHr = (50 + binding.seekFakeHr.progress).toFloat()
         val serviceIntent = Intent(this, SensorMonitorService::class.java).apply {
             action = SensorMonitorService.ACTION_DIRECT_SOS
-            putExtra(SensorMonitorService.EXTRA_FAKE_HR, fakeHr)
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(serviceIntent)

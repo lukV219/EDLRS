@@ -28,18 +28,16 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Background Foreground Service strictly compliant with Android 14–16 FGS standards.
- * - Runs a location foreground service, with the health type when a permitted HR sensor is available
+ * - Runs a location foreground service
  * - Continuously samples accelerometer G-force & GPS coordinates
  * - Streams real-time motion to openSUSE Host Reasoning Agent
- * - Streams native heart-rate samples when available and receives agent decisions from the host
+ * - Receives CSV heart rate and agent decisions from the host
  * - Launches EmergencyActivity via Legal Full-Screen Intent when Agent confirms TRUE_EMERGENCY
  */
 class SensorMonitorService : Service(), SensorEventListener {
 
     companion object {
         private const val TAG = "SensorMonitorService"
-        private const val LIVE_HR_SOURCE = "ANDROID_HEART_RATE"
-        private const val MAX_HR_SAMPLE_AGE_MS = 3000L
         const val CHANNEL_ID_MONITOR = "aiot_monitor_channel"
         const val CHANNEL_ID_EMERGENCY = "aiot_emergency_alarm_channel"
         const val MONITOR_NOTIFICATION_ID = 1001
@@ -50,7 +48,6 @@ class SensorMonitorService : Service(), SensorEventListener {
         const val ACTION_SIMULATE_WITH_HR = "com.aiot.emergency.SIMULATE_WITH_HR"
         const val ACTION_DIRECT_SOS = "com.aiot.emergency.DIRECT_SOS"
 
-        const val EXTRA_FAKE_HR = "EXTRA_FAKE_HR"
         const val EXTRA_FORCE_SAFE_ZONE = "EXTRA_FORCE_SAFE_ZONE"
         const val SIMULATED_FALL_MPS2 = 38.0
         const val EXTRA_GFORCE = "EXTRA_GFORCE"
@@ -61,10 +58,6 @@ class SensorMonitorService : Service(), SensorEventListener {
     private lateinit var prefs: PreferencesManager
     private lateinit var sensorManager: SensorManager
     private var accelerometer: Sensor? = null
-    private var heartRateSensor: Sensor? = null
-    private var heartRateRegistered = false
-    private var lastHeartRateBpm = 0f
-    private var lastHeartRateSampleMs: Long? = null
     private lateinit var fusedLocationClient: FusedLocationProviderClient
     private lateinit var locationCallback: LocationCallback
     private var nativeLocationManager: LocationManager? = null
@@ -86,7 +79,7 @@ class SensorMonitorService : Service(), SensorEventListener {
     private var lastAccelZ: Float = 9.8f
 
     // Synced state from openSUSE Reasoning Agent
-    private var latestSyncedHrBpm: Float = 72f
+    private var latestSyncedHrBpm: Float = 0f
     private var latestHrSource: String = "DATASET_SYNC"
     private var latestAgentState: String = "MONITORING"
     private var latestAgentReasoning: String = ""
@@ -114,7 +107,6 @@ class SensorMonitorService : Service(), SensorEventListener {
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-        heartRateSensor = sensorManager.getDefaultSensor(Sensor.TYPE_HEART_RATE)
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         nativeLocationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
@@ -148,8 +140,6 @@ class SensorMonitorService : Service(), SensorEventListener {
                 )
                 sendFallToReasoningAgent(
                     peakGForce = features.impactPeakG,
-                    hrSource = "DATASET_SYNC",
-                    fakeHrBpm = 0f,
                     isSimulated = false,
                     forceSafeZone = null,
                     features = features
@@ -244,14 +234,11 @@ class SensorMonitorService : Service(), SensorEventListener {
             }
             ACTION_SIMULATE_WITH_HR -> {
                 if (!isMonitoringActive) startMonitoring()
-                val fakeHr = intent.getFloatExtra(EXTRA_FAKE_HR, 145f)
                 val forceSafe = intent.getBooleanExtra(EXTRA_FORCE_SAFE_ZONE, false)
                 val simG = intent.getDoubleExtra(EXTRA_GFORCE, SIMULATED_FALL_MPS2)
-                Log.d(TAG, "Test Mode Fall dispatched -> G=$simG, FakeHR=$fakeHr, safeZone=$forceSafe")
+                Log.d(TAG, "Test Mode Fall dispatched -> G=$simG, safeZone=$forceSafe")
                 sendFallToReasoningAgent(
                     peakGForce = simG,
-                    hrSource = "FAKE_TEST_HR",
-                    fakeHrBpm = fakeHr,
                     isSimulated = true,
                     forceSafeZone = forceSafe,
                     features = FallDetectionEngine.FallFeatures(
@@ -272,14 +259,11 @@ class SensorMonitorService : Service(), SensorEventListener {
             }
             ACTION_DIRECT_SOS -> {
                 if (!isMonitoringActive) startMonitoring()
-                val fakeHr = intent.getFloatExtra(EXTRA_FAKE_HR, 150f)
                 val sosPayload = TelemetryData(
                     type = "MANUAL_SOS",
                     timestamp = System.currentTimeMillis(),
                     deviceId = prefs.getDeviceId(),
                     gForce = 30.0,
-                    heartRateBpm = fakeHr,
-                    hrSource = "FAKE_TEST_HR",
                     hasGpsFix = hasRealGpsFix,
                     latitude = if (hasRealGpsFix) currentLat else 0.0,
                     longitude = if (hasRealGpsFix) currentLon else 0.0,
@@ -290,7 +274,7 @@ class SensorMonitorService : Service(), SensorEventListener {
                     notes = "Direct SOS panic trigger"
                 )
                 sendJsonOverWebSocket(gson.toJson(sosPayload))
-                wakeDeviceAndLaunchEmergencyActivity(30.0, fakeHr, false, "MANUAL_SOS")
+                wakeDeviceAndLaunchEmergencyActivity(30.0, latestSyncedHrBpm, false, "MANUAL_SOS")
                 return START_STICKY
             }
             else -> {
@@ -308,26 +292,10 @@ class SensorMonitorService : Service(), SensorEventListener {
         }
         isMonitoringActive = true
 
-        val canReadHeartRate = heartRateSensor != null && ContextCompat.checkSelfPermission(
-            this, android.Manifest.permission.BODY_SENSORS
-        ) == PackageManager.PERMISSION_GRANTED
         val notification = buildMonitorNotification()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val locationType = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                if (canReadHeartRate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-                    try {
-                        startForeground(
-                            MONITOR_NOTIFICATION_ID, notification,
-                            locationType or ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH
-                        )
-                    } catch (e: SecurityException) {
-                        Log.w(TAG, "Health foreground service unavailable", e)
-                        startForeground(MONITOR_NOTIFICATION_ID, notification, locationType)
-                    }
-                } else {
-                    startForeground(MONITOR_NOTIFICATION_ID, notification, locationType)
-                }
+                startForeground(MONITOR_NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION)
             } else {
                 startForeground(MONITOR_NOTIFICATION_ID, notification)
             }
@@ -337,16 +305,6 @@ class SensorMonitorService : Service(), SensorEventListener {
 
         accelerometer?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
-
-        if (canReadHeartRate) {
-            try {
-                heartRateRegistered = sensorManager.registerListener(
-                    this, heartRateSensor, SensorManager.SENSOR_DELAY_NORMAL
-                )
-            } catch (e: SecurityException) {
-                Log.w(TAG, "Heart-rate sensor unavailable", e)
-            }
         }
 
         val fineGranted = ContextCompat.checkSelfPermission(
@@ -398,8 +356,6 @@ class SensorMonitorService : Service(), SensorEventListener {
     private fun stopMonitoring() {
         isMonitoringActive = false
         isWsConnected = false
-        heartRateRegistered = false
-        lastHeartRateSampleMs = null
         accelerationPeak = null
         pendingPayloadJson = null
         try {
@@ -515,18 +471,6 @@ class SensorMonitorService : Service(), SensorEventListener {
 
     override fun onSensorChanged(event: SensorEvent?) {
         if (event == null || !isMonitoringActive) return
-        if (event.sensor.type == Sensor.TYPE_HEART_RATE) {
-            val bpm = event.values[0]
-            lastHeartRateBpm = bpm
-            lastHeartRateSampleMs = if (bpm.isFinite() && bpm > 0 && event.accuracy > SensorManager.SENSOR_STATUS_UNRELIABLE) {
-                event.timestamp / 1_000_000L
-            } else {
-                null
-            }
-            // Forward every HR event, including a brief low value or loss of contact.
-            transmitTelemetry(force = true)
-            return
-        }
         if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
 
         lastAccelX = event.values[0]
@@ -545,7 +489,6 @@ class SensorMonitorService : Service(), SensorEventListener {
         val now = SystemClock.elapsedRealtime()
         if (!force && now - lastTelemetrySendTime < 250) return
         lastTelemetrySendTime = now
-        val sampleMs = lastHeartRateSampleMs?.takeIf { now - it in 0L until MAX_HR_SAMPLE_AGE_MS }
 
         val telemetry = TelemetryData(
             type = "TELEMETRY",
@@ -556,10 +499,6 @@ class SensorMonitorService : Service(), SensorEventListener {
             accelX = lastAccelX,
             accelY = lastAccelY,
             accelZ = lastAccelZ,
-            heartRateBpm = if (sampleMs != null) lastHeartRateBpm else 0f,
-            hrSource = if (heartRateRegistered) LIVE_HR_SOURCE else "DATASET_SYNC",
-            hrSampleElapsedMs = sampleMs,
-            hrSampleAgeMs = sampleMs?.let { now - it },
             hasGpsFix = hasRealGpsFix,
             latitude = if (hasRealGpsFix) currentLat else 0.0,
             longitude = if (hasRealGpsFix) currentLon else 0.0,
@@ -604,19 +543,10 @@ class SensorMonitorService : Service(), SensorEventListener {
         sendBroadcast(localIntent)
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
-        if (isMonitoringActive && sensor?.type == Sensor.TYPE_HEART_RATE &&
-            accuracy <= SensorManager.SENSOR_STATUS_UNRELIABLE
-        ) {
-            lastHeartRateSampleMs = null
-            transmitTelemetry(force = true)
-        }
-    }
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
 
     private fun sendFallToReasoningAgent(
         peakGForce: Double,
-        hrSource: String,
-        fakeHrBpm: Float,
         isSimulated: Boolean,
         forceSafeZone: Boolean?,
         features: FallDetectionEngine.FallFeatures? = null
@@ -628,9 +558,6 @@ class SensorMonitorService : Service(), SensorEventListener {
             timestamp = System.currentTimeMillis(),
             deviceId = prefs.getDeviceId(),
             gForce = peakGForce,
-            heartRateBpm = fakeHrBpm,
-            hrvRmssdMs = if (fakeHrBpm >= prefs.hrThresholdBpm) 11.2f else 36.0f,
-            hrSource = hrSource,
             hasGpsFix = hasRealGpsFix,
             latitude = if (hasRealGpsFix) currentLat else 0.0,
             longitude = if (hasRealGpsFix) currentLon else 0.0,
