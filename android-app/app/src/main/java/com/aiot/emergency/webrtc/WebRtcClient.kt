@@ -4,6 +4,8 @@ import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
 import android.media.AudioManager
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import org.webrtc.*
 
@@ -35,6 +37,13 @@ class WebRtcClient(
     private var currentCameraId: String? = null
     private val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
     private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+
+    // WebRTC invokes camera-switch callbacks on its camera thread; UI work must be
+    // bounced back to the main thread or Android throws CalledFromWrongThreadException.
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @Volatile
+    private var isClosed = false
 
     companion object {
         private const val TAG = "WebRtcClient"
@@ -252,17 +261,35 @@ class WebRtcClient(
     }
 
     fun switchCamera(onComplete: ((isFront: Boolean) -> Unit)? = null) {
-        videoCapturer?.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
-            override fun onCameraSwitchDone(isFrontCamera: Boolean) {
-                Log.d(TAG, "Camera switched. Front facing: $isFrontCamera")
-                localRenderer.setMirror(isFrontCamera)
-                onComplete?.invoke(isFrontCamera)
-            }
+        val capturer = videoCapturer
+        if (capturer == null) {
+            Log.w(TAG, "Camera switch ignored: no active video capturer")
+            return
+        }
 
-            override fun onCameraSwitchError(errorDescription: String?) {
-                Log.e(TAG, "Camera switch error: $errorDescription")
-            }
-        })
+        try {
+            capturer.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+                override fun onCameraSwitchDone(isFrontCamera: Boolean) {
+                    Log.d(TAG, "Camera switched. Front facing: $isFrontCamera")
+                    // This callback arrives on WebRTC's camera thread. Mirroring the
+                    // renderer and running caller UI code must happen on the main thread.
+                    mainHandler.post {
+                        if (!isClosed) {
+                            localRenderer.setMirror(isFrontCamera)
+                            onComplete?.invoke(isFrontCamera)
+                        }
+                    }
+                }
+
+                override fun onCameraSwitchError(errorDescription: String?) {
+                    Log.e(TAG, "Camera switch error: $errorDescription")
+                }
+            })
+        } catch (e: Exception) {
+            // Some devices throw if a switch is requested while the session is
+            // still changing cameras; never let that take down the emergency UI.
+            Log.e(TAG, "switchCamera failed: ${e.message}", e)
+        }
     }
 
     fun toggleTorch(): Boolean {
@@ -286,6 +313,7 @@ class WebRtcClient(
     }
 
     fun close() {
+        isClosed = true
         try {
             if (isTorchOn) {
                 toggleTorch()

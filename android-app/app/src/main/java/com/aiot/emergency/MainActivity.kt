@@ -16,6 +16,7 @@ import androidx.core.content.ContextCompat
 import com.aiot.emergency.databinding.ActivityMainBinding
 import com.aiot.emergency.utils.PreferencesManager
 import com.google.android.gms.location.LocationServices
+import com.google.android.gms.location.Priority
 import com.google.gson.Gson
 import com.google.gson.JsonObject
 import okhttp3.*
@@ -77,6 +78,7 @@ class MainActivity : AppCompatActivity() {
             val gForce = intent.getDoubleExtra("G_FORCE", 9.8)
             val lat = intent.getDoubleExtra("LAT", 0.0)
             val lon = intent.getDoubleExtra("LON", 0.0)
+            val hasGpsFix = intent.getBooleanExtra("HAS_GPS_FIX", lat != 0.0 && lon != 0.0)
             val inSafeZone = intent.getBooleanExtra("IN_SAFE_ZONE", false)
             val distance = intent.getFloatExtra("DISTANCE_SAFE", 0f)
             val hrBpm = intent.getFloatExtra("HEART_RATE_BPM", 0f)
@@ -129,15 +131,29 @@ class MainActivity : AppCompatActivity() {
                 binding.tvAgentReasoningSummary.text = reasoning
             }
 
-            // Update GPS readout
-            binding.tvCurrentGpsDisplay.text =
-                "Current GPS: ${"%.5f".format(lat)}, ${"%.5f".format(lon)} (${if (inSafeZone) "Inside Safe Zone" else "Outside: ${"%.0f".format(distance)}m"})"
-            binding.tvCurrentGpsDisplay.setTextColor(
-                ContextCompat.getColor(
-                    this@MainActivity,
-                    if (inSafeZone) R.color.safe_green else R.color.warning_amber
+            // Update GPS readout (never show a dummy location)
+            if (hasGpsFix) {
+                val zoneText = if (inSafeZone) {
+                    "Inside Safe Zone"
+                } else if (distance < Float.MAX_VALUE) {
+                    "Outside: ${"%.0f".format(distance)}m"
+                } else {
+                    "Safe Zone not set"
+                }
+                binding.tvCurrentGpsDisplay.text =
+                    "Current GPS: ${"%.5f".format(lat)}, ${"%.5f".format(lon)} ($zoneText)"
+                binding.tvCurrentGpsDisplay.setTextColor(
+                    ContextCompat.getColor(
+                        this@MainActivity,
+                        if (inSafeZone) R.color.safe_green else R.color.warning_amber
+                    )
                 )
-            )
+            } else {
+                binding.tvCurrentGpsDisplay.text = "Current GPS: acquiring fix…"
+                binding.tvCurrentGpsDisplay.setTextColor(
+                    ContextCompat.getColor(this@MainActivity, R.color.text_muted)
+                )
+            }
         }
     }
 
@@ -166,8 +182,8 @@ class MainActivity : AppCompatActivity() {
         binding.etServerIp.setText(prefs.serverIp)
         binding.etServerPort.setText(prefs.serverPort.toString())
         binding.switchSafeZone.isChecked = prefs.isSafeZoneEnabled
-        binding.etSafeLat.setText(prefs.safeLatitude.toString())
-        binding.etSafeLon.setText(prefs.safeLongitude.toString())
+        binding.etSafeLat.setText(if (prefs.hasConfiguredSafeZone) prefs.safeLatitude.toString() else "")
+        binding.etSafeLon.setText(if (prefs.hasConfiguredSafeZone) prefs.safeLongitude.toString() else "")
         binding.etSafeRadius.setText(prefs.safeRadiusMeters.toInt().toString())
         binding.etThreshold.setText(prefs.gforceThreshold.toString())
         binding.etHrThreshold.setText(prefs.hrThresholdBpm.toInt().toString())
@@ -333,6 +349,23 @@ class MainActivity : AppCompatActivity() {
     private fun acquireCurrentLocationForSafeZone() {
         try {
             val fusedClient = LocationServices.getFusedLocationProviderClient(this)
+            fusedClient.getCurrentLocation(Priority.PRIORITY_HIGH_ACCURACY, null)
+                .addOnSuccessListener { location ->
+                    if (location != null) {
+                        applySafeZoneLocation(location.latitude, location.longitude)
+                    } else {
+                        acquireLastKnownLocationForSafeZone()
+                    }
+                }
+                .addOnFailureListener { acquireLastKnownLocationForSafeZone() }
+        } catch (e: SecurityException) {
+            Toast.makeText(this, "Location permission required.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun acquireLastKnownLocationForSafeZone() {
+        try {
+            val fusedClient = LocationServices.getFusedLocationProviderClient(this)
             fusedClient.lastLocation.addOnSuccessListener { location ->
                 if (location != null) {
                     applySafeZoneLocation(location.latitude, location.longitude)
@@ -436,8 +469,11 @@ class MainActivity : AppCompatActivity() {
         prefs.serverIp = binding.etServerIp.text.toString().trim()
         prefs.serverPort = binding.etServerPort.text.toString().toIntOrNull() ?: 8000
         prefs.isSafeZoneEnabled = binding.switchSafeZone.isChecked
-        prefs.safeLatitude = binding.etSafeLat.text.toString().toDoubleOrNull() ?: PreferencesManager.DEFAULT_SAFE_LAT
-        prefs.safeLongitude = binding.etSafeLon.text.toString().toDoubleOrNull() ?: PreferencesManager.DEFAULT_SAFE_LON
+        // Blank fields clear the safe zone instead of injecting a dummy location.
+        val latText = binding.etSafeLat.text.toString().trim()
+        val lonText = binding.etSafeLon.text.toString().trim()
+        prefs.safeLatitude = if (latText.isEmpty()) Double.NaN else (latText.toDoubleOrNull() ?: prefs.safeLatitude)
+        prefs.safeLongitude = if (lonText.isEmpty()) Double.NaN else (lonText.toDoubleOrNull() ?: prefs.safeLongitude)
         prefs.safeRadiusMeters = binding.etSafeRadius.text.toString().toFloatOrNull() ?: PreferencesManager.DEFAULT_SAFE_RADIUS
         prefs.gforceThreshold = binding.etThreshold.text.toString().toFloatOrNull() ?: PreferencesManager.DEFAULT_GFORCE_THRESHOLD
         prefs.hrThresholdBpm = binding.etHrThreshold.text.toString().toFloatOrNull() ?: PreferencesManager.DEFAULT_HR_THRESHOLD

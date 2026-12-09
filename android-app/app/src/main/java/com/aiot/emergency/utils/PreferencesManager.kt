@@ -27,12 +27,35 @@ class PreferencesManager(context: Context) {
 
         const val DEFAULT_SERVER_IP = "192.168.1.100"
         const val DEFAULT_SERVER_PORT = 8000
-        const val DEFAULT_SAFE_LAT = 37.7749
-        const val DEFAULT_SAFE_LON = -122.4194
+        // No dummy location: the safe zone stays unset until the user captures it.
+        val DEFAULT_SAFE_LAT = Double.NaN
+        val DEFAULT_SAFE_LON = Double.NaN
         const val DEFAULT_SAFE_RADIUS = 100f
         const val DEFAULT_GFORCE_THRESHOLD = 25.0f
         const val DEFAULT_HR_THRESHOLD = 115.0f
         const val DEFAULT_FAKE_TEST_HR = 145
+    }
+
+    init {
+        clearLegacyDummySafeZone()
+    }
+
+    /**
+     * Older builds seeded the safe zone with San Francisco demo coordinates.
+     * Clear those once so the app no longer reports a dummy location/geofence.
+     */
+    private fun clearLegacyDummySafeZone() {
+        val lat = java.lang.Double.longBitsToDouble(
+            prefs.getLong(KEY_SAFE_LAT, java.lang.Double.doubleToLongBits(Double.NaN))
+        )
+        val lon = java.lang.Double.longBitsToDouble(
+            prefs.getLong(KEY_SAFE_LON, java.lang.Double.doubleToLongBits(Double.NaN))
+        )
+        val isLegacyDummy = kotlin.math.abs(lat - 37.7749) < 1e-6 &&
+            kotlin.math.abs(lon + 122.4194) < 1e-6
+        if (isLegacyDummy) {
+            prefs.edit().remove(KEY_SAFE_LAT).remove(KEY_SAFE_LON).apply()
+        }
     }
 
     var serverIp: String
@@ -62,6 +85,10 @@ class PreferencesManager(context: Context) {
     var safeRadiusMeters: Float
         get() = prefs.getFloat(KEY_SAFE_RADIUS, DEFAULT_SAFE_RADIUS)
         set(value) = prefs.edit().putFloat(KEY_SAFE_RADIUS, value).apply()
+
+    /** True only when the user has captured/entered real safe-zone coordinates. */
+    val hasConfiguredSafeZone: Boolean
+        get() = !safeLatitude.isNaN() && !safeLongitude.isNaN()
 
     var gforceThreshold: Float
         get() = prefs.getFloat(KEY_GFORCE_THRESHOLD, DEFAULT_GFORCE_THRESHOLD)

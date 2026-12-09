@@ -33,6 +33,36 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HR_DATASET_PATH = os.path.join(BASE_DIR, "datasets", "hr_imu_dataset.csv")
 
 
+def _to_float(value, default: Optional[float] = None) -> Optional[float]:
+    """Best-effort float conversion that tolerates None/missing JSON fields."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalize_location(data: Dict) -> None:
+    """
+    Normalize GPS fields coming from the phone.
+
+    A phone without a fix may omit coordinates or send 0,0. In that case we drop
+    the coordinates so the dashboard never renders a dummy location. A real fix
+    sets has_gps_fix=True and keeps the values.
+    """
+    lat = _to_float(data.get("latitude"))
+    lon = _to_float(data.get("longitude"))
+    claimed_fix = data.get("has_gps_fix")
+
+    has_fix = lat is not None and lon is not None and not (lat == 0.0 and lon == 0.0)
+    if claimed_fix is not None:
+        has_fix = bool(claimed_fix) and has_fix
+
+    data["has_gps_fix"] = has_fix
+    data["latitude"] = lat if has_fix else None
+    data["longitude"] = lon if has_fix else None
+    data["accuracy"] = _to_float(data.get("accuracy"), 0.0) or 0.0
+
+
 def get_local_lan_ips() -> List[str]:
     """Discovers non-loopback IPv4 addresses on the local Wi-Fi / LAN."""
     import subprocess
@@ -220,8 +250,9 @@ agent = EmergencyDecisionAgent(
     impact_threshold=25.0,
     hr_threshold_bpm=115.0,
     sync_window_sec=8.0,
-    safe_lat=37.7749,
-    safe_lon=-122.4194,
+    # Safe zone is unset until the dashboard/user configures it (no dummy coords).
+    safe_lat=None,
+    safe_lon=None,
     safe_radius_meters=100.0,
     enable_safe_zone=True,
 )
@@ -330,8 +361,8 @@ class SimulationRequest(BaseModel):
     accel_x: float = 18.2
     accel_y: float = 12.1
     accel_z: float = 23.8
-    latitude: float = 37.7850
-    longitude: float = -122.4050
+    latitude: float = 0.0
+    longitude: float = 0.0
     in_safe_zone: bool = False
     trigger_source: str = "MANUAL_TEST"
 
@@ -358,6 +389,7 @@ async def serve_dashboard(request: Request):
             "safe_lon": agent.safe_lon,
             "safe_radius": agent.safe_radius_meters,
             "safe_zone_enabled": agent.enable_safe_zone,
+            "safe_zone_configured": agent.safe_zone_configured,
             "impact_threshold": agent.impact_threshold,
             "hr_threshold_bpm": agent.hr_threshold_bpm,
             "scenarios": hr_dataset.list_scenarios(),
@@ -378,6 +410,13 @@ async def health_check():
         "active_hr_scenario": hr_dataset.active_scenario,
         "impact_threshold": agent.impact_threshold,
         "hr_threshold_bpm": agent.hr_threshold_bpm,
+        "safe_zone": {
+            "lat": agent.safe_lat,
+            "lon": agent.safe_lon,
+            "radius_m": agent.safe_radius_meters,
+            "enabled": agent.enable_safe_zone,
+            "configured": agent.safe_zone_configured,
+        },
     }
 
 
@@ -462,6 +501,7 @@ async def run_server_simulation(sim: SimulationRequest):
     data = sim.model_dump()
     data["device_id"] = "dashboard_sim"
     data["hr_source"] = "SIMULATION_MODE"
+    _normalize_location(data)
 
     log_telemetry(data)
     decision = agent.evaluate(data)
@@ -541,6 +581,9 @@ async def ws_telemetry_endpoint(websocket: WebSocket):
             data = json.loads(text)
             last_android_packet_time = time.time()
 
+            # Drop dummy/missing coordinates so no fake location reaches the UI.
+            _normalize_location(data)
+
             # Fuse with HR-IMU Dataset unless Android Test Mode sent an explicit fake HR override
             hr_mode = data.get("hr_source", "DATASET_SYNC")
             hr_sample = hr_dataset.get_current_sample(advance_if_due=True)
@@ -619,6 +662,13 @@ async def ws_dashboard_endpoint(websocket: WebSocket):
         "decision": latest_decision,
         "hr_sample": hr_sample,
         "android_connected": len(android_telemetry_sockets) > 0,
+        "safe_zone": {
+            "lat": agent.safe_lat,
+            "lon": agent.safe_lon,
+            "radius_m": agent.safe_radius_meters,
+            "enabled": agent.enable_safe_zone,
+            "configured": agent.safe_zone_configured,
+        },
     }))
 
     try:

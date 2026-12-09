@@ -88,19 +88,33 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
         val heartRateBpm = intent.getFloatExtra("HEART_RATE_BPM", 0f)
         val lat = intent.getDoubleExtra("LATITUDE", 0.0)
         val lon = intent.getDoubleExtra("LONGITUDE", 0.0)
+        val hasGpsFix = intent.getBooleanExtra("HAS_GPS_FIX", lat != 0.0 && lon != 0.0)
         val inSafeZone = intent.getBooleanExtra("IN_SAFE_ZONE", false)
+        val safeZoneConfigured = intent.getBooleanExtra("SAFE_ZONE_CONFIGURED", false)
 
         binding.tvHudGForce.text = "Peak Impact: ${"%.1f".format(peakGForce)} m/s²"
         binding.tvHudHeartRate.text = if (heartRateBpm > 0f) "Heart Rate: ${"%.0f".format(heartRateBpm)} BPM" else "Heart Rate: Synced"
-        binding.tvHudGps.text = if (lat != 0.0 && lon != 0.0) "GPS: ${"%.5f".format(lat)}, ${"%.5f".format(lon)}" else "GPS: Acquiring fix…"
-        binding.tvHudSafeZone.text = if (inSafeZone) "Zone: INSIDE SAFE ZONE" else "Zone: OUTSIDE SAFE ZONE"
+        binding.tvHudGps.text = if (hasGpsFix) "GPS: ${"%.5f".format(lat)}, ${"%.5f".format(lon)}" else "GPS: Acquiring fix…"
+        binding.tvHudSafeZone.text = when {
+            !safeZoneConfigured -> "Zone: SAFE ZONE NOT SET"
+            inSafeZone -> "Zone: INSIDE SAFE ZONE"
+            else -> "Zone: OUTSIDE SAFE ZONE"
+        }
         binding.tvHudSafeZone.setTextColor(
-            ContextCompat.getColor(this, if (inSafeZone) R.color.safe_green else R.color.emergency_red)
+            ContextCompat.getColor(
+                this,
+                if (!safeZoneConfigured) R.color.text_muted else if (inSafeZone) R.color.safe_green else R.color.emergency_red
+            )
         )
     }
 
     private fun setupLocalControls() {
         binding.btnSwitchCamera.setOnClickListener {
+            if (webRtcClient == null) {
+                showCommandBanner("⚠️ Camera not ready")
+                return@setOnClickListener
+            }
+            showCommandBanner("Switching camera…")
             webRtcClient?.switchCamera { isFront ->
                 showCommandBanner(if (isFront) "Switched to Front Camera" else "Switched to Rear Camera")
             }
@@ -231,10 +245,13 @@ class EmergencyActivity : AppCompatActivity(), SignalingClient.SignalingListener
     }
 
     private fun showCommandBanner(message: String) {
-        binding.tvRemoteCommandBanner.text = message
-        binding.tvRemoteCommandBanner.visibility = View.VISIBLE
-        mainHandler.removeCallbacks(hideBannerRunnable)
-        mainHandler.postDelayed(hideBannerRunnable, 3500L)
+        // May be invoked from WebRTC camera callbacks; views must be touched on main.
+        mainHandler.post {
+            binding.tvRemoteCommandBanner.text = message
+            binding.tvRemoteCommandBanner.visibility = View.VISIBLE
+            mainHandler.removeCallbacks(hideBannerRunnable)
+            mainHandler.postDelayed(hideBannerRunnable, 3500L)
+        }
     }
 
     private val hideBannerRunnable = Runnable {

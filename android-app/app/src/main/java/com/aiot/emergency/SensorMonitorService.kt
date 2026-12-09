@@ -66,13 +66,17 @@ class SensorMonitorService : Service(), SensorEventListener {
     private lateinit var fallEngine: FallDetectionEngine
     private var wakeLock: PowerManager.WakeLock? = null
 
-    private var currentLat: Double = 37.7749
-    private var currentLon: Double = -122.4194
+    // No dummy location: stay at 0,0 until a real fix arrives from the OS.
+    private var currentLat: Double = 0.0
+    private var currentLon: Double = 0.0
     private var currentSpeed: Float = 0f
     private var currentAccuracy: Float = 0f
     private var hasRealGpsFix: Boolean = false
-    private var inSafeZone: Boolean = true
-    private var distanceToSafeZone: Float = 0f
+    private var inSafeZone: Boolean = false
+    private var distanceToSafeZone: Float = Float.MAX_VALUE
+    private var lastAccelX: Float = 0f
+    private var lastAccelY: Float = 0f
+    private var lastAccelZ: Float = 9.8f
 
     // Synced state from openSUSE Reasoning Agent
     private var latestSyncedHrBpm: Float = 72f
@@ -96,8 +100,6 @@ class SensorMonitorService : Service(), SensorEventListener {
     override fun onCreate() {
         super.onCreate()
         prefs = PreferencesManager(this)
-        currentLat = prefs.safeLatitude
-        currentLon = prefs.safeLongitude
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
@@ -172,22 +174,45 @@ class SensorMonitorService : Service(), SensorEventListener {
     }
 
     private fun onNewLocation(location: Location) {
+        // Reject the classic "no fix" sentinel so we never publish a dummy location.
+        if (location.latitude == 0.0 && location.longitude == 0.0) {
+            Log.d(TAG, "Ignoring empty location fix (0,0)")
+            return
+        }
+
         currentLat = location.latitude
         currentLon = location.longitude
-        currentSpeed = location.speed
-        currentAccuracy = location.accuracy
+        currentSpeed = if (location.hasSpeed()) location.speed else 0f
+        currentAccuracy = if (location.hasAccuracy()) location.accuracy else 0f
         hasRealGpsFix = true
 
-        val evaluation = SafeZoneHelper.evaluate(
-            currentLat = currentLat,
-            currentLon = currentLon,
-            safeLat = prefs.safeLatitude,
-            safeLon = prefs.safeLongitude,
-            radiusMeters = prefs.safeRadiusMeters,
-            safeZoneEnabled = prefs.isSafeZoneEnabled
+        if (prefs.isSafeZoneEnabled && prefs.hasConfiguredSafeZone) {
+            val evaluation = SafeZoneHelper.evaluate(
+                currentLat = currentLat,
+                currentLon = currentLon,
+                safeLat = prefs.safeLatitude,
+                safeLon = prefs.safeLongitude,
+                radiusMeters = prefs.safeRadiusMeters,
+                safeZoneEnabled = true
+            )
+            inSafeZone = evaluation.inSafeZone
+            distanceToSafeZone = evaluation.distanceMeters
+        } else {
+            inSafeZone = false
+            distanceToSafeZone = Float.MAX_VALUE
+        }
+
+        Log.d(
+            TAG,
+            "GPS fix: %.5f, %.5f (±%.0fm, provider=%s)".format(
+                currentLat, currentLon, currentAccuracy, location.provider ?: "unknown"
+            )
         )
-        inSafeZone = evaluation.inSafeZone
-        distanceToSafeZone = evaluation.distanceMeters
+
+        // Push the new fix immediately (and keep the UI in sync) instead of waiting
+        // for the next accelerometer sample.
+        broadcastUiUpdate(lastGForceSample)
+        if (isMonitoringActive) transmitTelemetry(force = true)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -227,10 +252,11 @@ class SensorMonitorService : Service(), SensorEventListener {
                     gForce = 30.0,
                     heartRateBpm = fakeHr,
                     hrSource = "FAKE_TEST_HR",
-                    latitude = currentLat,
-                    longitude = currentLon,
+                    hasGpsFix = hasRealGpsFix,
+                    latitude = if (hasRealGpsFix) currentLat else 0.0,
+                    longitude = if (hasRealGpsFix) currentLon else 0.0,
                     inSafeZone = false,
-                    distanceToSafeZoneM = distanceToSafeZone,
+                    distanceToSafeZoneM = if (distanceToSafeZone == Float.MAX_VALUE) -1f else distanceToSafeZone,
                     safeZoneEnabled = prefs.isSafeZoneEnabled,
                     triggerSource = "MANUAL_TEST",
                     notes = "Direct SOS panic trigger"
@@ -273,20 +299,36 @@ class SensorMonitorService : Service(), SensorEventListener {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
         }
 
+        val fineGranted = ContextCompat.checkSelfPermission(
+            this, android.Manifest.permission.ACCESS_FINE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED
+        val locationPriority = if (fineGranted) {
+            Priority.PRIORITY_HIGH_ACCURACY
+        } else {
+            Priority.PRIORITY_BALANCED_POWER_ACCURACY
+        }
+
         try {
             fusedLocationClient.requestLocationUpdates(
-                LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 2500L)
-                    .setMinUpdateIntervalMillis(1000L).build(),
+                LocationRequest.Builder(locationPriority, 2000L)
+                    .setMinUpdateIntervalMillis(1000L)
+                    .setMinUpdateDistanceMeters(0f)
+                    .setWaitForAccurateLocation(false)
+                    .build(),
                 locationCallback,
                 Looper.getMainLooper()
             )
+            // Ask for an immediate fix so the map populates without waiting.
+            fusedLocationClient.getCurrentLocation(locationPriority, null)
+                .addOnSuccessListener { loc -> loc?.let { onNewLocation(it) } }
+
             nativeLocationManager?.let { lm ->
                 nativeLocationListener?.let { listener ->
                     if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
-                        lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 3000L, 2f, listener, Looper.getMainLooper())
+                        lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 2000L, 0f, listener, Looper.getMainLooper())
                     }
                     if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
-                        lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 3000L, 2f, listener, Looper.getMainLooper())
+                        lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 2000L, 0f, listener, Looper.getMainLooper())
                     }
                 }
             }
@@ -296,6 +338,10 @@ class SensorMonitorService : Service(), SensorEventListener {
             Log.e(TAG, "Error registering location updates: ${e.message}")
         }
 
+        // Guarantee a location-carrying telemetry packet every second even when the
+        // user is stationary and the accelerometer is quiet.
+        handler.postDelayed(telemetryTicker, 1000L)
+
         connectTelemetryWebSocket()
     }
 
@@ -303,6 +349,7 @@ class SensorMonitorService : Service(), SensorEventListener {
         isMonitoringActive = false
         isWsConnected = false
         try {
+            handler.removeCallbacks(telemetryTicker)
             sensorManager.unregisterListener(this)
             fusedLocationClient.removeLocationUpdates(locationCallback)
             nativeLocationListener?.let { nativeLocationManager?.removeUpdates(it) }
@@ -394,46 +441,59 @@ class SensorMonitorService : Service(), SensorEventListener {
     override fun onSensorChanged(event: SensorEvent?) {
         if (event == null || event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
 
-        val x = event.values[0]
-        val y = event.values[1]
-        val z = event.values[2]
+        lastAccelX = event.values[0]
+        lastAccelY = event.values[1]
+        lastAccelZ = event.values[2]
 
-        val magnitude = fallEngine.processSensorSample(x, y, z)
-        lastGForceSample = magnitude
+        lastGForceSample = fallEngine.processSensorSample(lastAccelX, lastAccelY, lastAccelZ)
+        transmitTelemetry()
+    }
 
+    /** Sends the current sensor + GPS snapshot, throttled unless forced. */
+    private fun transmitTelemetry(force: Boolean = false) {
         val now = System.currentTimeMillis()
-        if (now - lastTelemetrySendTime > 250) {
-            lastTelemetrySendTime = now
+        if (!force && now - lastTelemetrySendTime < 250) return
+        lastTelemetrySendTime = now
 
-            val telemetry = TelemetryData(
-                type = "TELEMETRY",
-                timestamp = now,
-                deviceId = prefs.getDeviceId(),
-                gForce = magnitude,
-                accelX = x,
-                accelY = y,
-                accelZ = z,
-                heartRateBpm = 0f, // Server fuses live HR-IMU Dataset sample
-                hrSource = "DATASET_SYNC",
-                latitude = currentLat,
-                longitude = currentLon,
-                accuracy = currentAccuracy,
-                speed = currentSpeed,
-                inSafeZone = inSafeZone,
-                distanceToSafeZoneM = distanceToSafeZone,
-                safeZoneEnabled = prefs.isSafeZoneEnabled
-            )
+        val telemetry = TelemetryData(
+            type = "TELEMETRY",
+            timestamp = now,
+            deviceId = prefs.getDeviceId(),
+            gForce = lastGForceSample,
+            accelX = lastAccelX,
+            accelY = lastAccelY,
+            accelZ = lastAccelZ,
+            heartRateBpm = 0f, // Server fuses live HR-IMU Dataset sample
+            hrSource = "DATASET_SYNC",
+            hasGpsFix = hasRealGpsFix,
+            latitude = if (hasRealGpsFix) currentLat else 0.0,
+            longitude = if (hasRealGpsFix) currentLon else 0.0,
+            accuracy = currentAccuracy,
+            speed = currentSpeed,
+            inSafeZone = inSafeZone,
+            distanceToSafeZoneM = if (distanceToSafeZone == Float.MAX_VALUE) -1f else distanceToSafeZone,
+            safeZoneEnabled = prefs.isSafeZoneEnabled
+        )
 
-            if (isWsConnected) {
-                telemetryWebSocket?.send(gson.toJson(telemetry))
-            }
-            broadcastUiUpdate(magnitude)
+        if (isWsConnected) {
+            telemetryWebSocket?.send(gson.toJson(telemetry))
+        }
+        broadcastUiUpdate(lastGForceSample)
+    }
+
+    /** Keeps GPS flowing at ~1 Hz for the whole time monitoring is active. */
+    private val telemetryTicker = object : Runnable {
+        override fun run() {
+            if (!isMonitoringActive) return
+            transmitTelemetry(force = true)
+            handler.postDelayed(this, 1000L)
         }
     }
 
     private fun broadcastUiUpdate(gForce: Double) {
         val localIntent = Intent(BROADCAST_TELEMETRY).apply {
             putExtra("G_FORCE", gForce)
+            putExtra("HAS_GPS_FIX", hasRealGpsFix)
             putExtra("LAT", currentLat)
             putExtra("LON", currentLon)
             putExtra("IN_SAFE_ZONE", inSafeZone)
@@ -466,10 +526,11 @@ class SensorMonitorService : Service(), SensorEventListener {
             heartRateBpm = fakeHrBpm,
             hrvRmssdMs = if (fakeHrBpm >= prefs.hrThresholdBpm) 11.2f else 36.0f,
             hrSource = hrSource,
-            latitude = currentLat,
-            longitude = currentLon,
+            hasGpsFix = hasRealGpsFix,
+            latitude = if (hasRealGpsFix) currentLat else 0.0,
+            longitude = if (hasRealGpsFix) currentLon else 0.0,
             inSafeZone = effectiveInSafeZone,
-            distanceToSafeZoneM = distanceToSafeZone,
+            distanceToSafeZoneM = if (distanceToSafeZone == Float.MAX_VALUE) -1f else distanceToSafeZone,
             safeZoneEnabled = prefs.isSafeZoneEnabled,
             triggerSource = if (isSimulated) "MANUAL_TEST" else "AUTO_SENSOR",
             notes = if (effectiveInSafeZone) "Impact inside Safe Zone" else "Impact outside Safe Zone"
@@ -491,9 +552,11 @@ class SensorMonitorService : Service(), SensorEventListener {
                     Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra("PEAK_GFORCE", peakGForce)
             putExtra("HEART_RATE_BPM", syncedHrBpm)
+            putExtra("HAS_GPS_FIX", hasRealGpsFix)
             putExtra("LATITUDE", currentLat)
             putExtra("LONGITUDE", currentLon)
             putExtra("IN_SAFE_ZONE", insideSafeZone)
+            putExtra("SAFE_ZONE_CONFIGURED", prefs.isSafeZoneEnabled && prefs.hasConfiguredSafeZone)
         }
 
         val fullScreenPendingIntent = PendingIntent.getActivity(

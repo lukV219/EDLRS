@@ -228,6 +228,7 @@ A) Android -> Server  (WS /ws/telemetry), JSON from TelemetryData.kt:
      "heart_rate_bpm": float,          // 0 when DATASET_SYNC (server fills it)
      "hrv_rmssd_ms": float,
      "hr_source": "DATASET_SYNC" | "FAKE_TEST_HR" | "SIMULATION_MODE" | ...,
+     "has_gps_fix": bool,              // false -> server drops lat/lon (no dummy location)
      "latitude": double, "longitude": double,
      "accuracy": float, "speed": float,
      "in_safe_zone": bool,
@@ -254,7 +255,8 @@ B) Server -> Android  (same /ws/telemetry socket), ACK:
    /agent_state; Android parses defensively.
 
 C) Server -> Dashboard (WS /ws/dashboard):
-   INITIAL_STATE     {telemetry, decision, hr_sample, android_connected}
+   INITIAL_STATE     {telemetry, decision, hr_sample, android_connected, safe_zone}
+                     safe_zone = {lat, lon, radius_m, enabled, configured}
    LIVE_TELEMETRY    {telemetry, decision, hr_sample, android_connected, client_ip}
    HR_DATASET_TICK   {hr_sample, android_connected, thresholds?}
    ANDROID_STATUS    {android_connected}
@@ -299,7 +301,7 @@ POST /api/command              body {action} -> relay to android signaling socke
 SimulationRequest defaults (Pydantic):
   type="FALL_TRIGGER", g_force=32.4, heart_rate_bpm=148.0, hrv_rmssd_ms=11.5,
   accel_x=18.2, accel_y=12.1, accel_z=23.8,
-  latitude=37.7850, longitude=-122.4050, in_safe_zone=False,
+  latitude=0.0, longitude=0.0 (dashboard fills real coords), in_safe_zone=False,
   trigger_source="MANUAL_TEST". device_id forced to "dashboard_sim".
 Server port: env AIOT_PORT, default 8000; binds 0.0.0.0 (uvicorn).
 LAN IP discovery: `ip -4 -o addr show scope global`, UDP route probe, hostname
@@ -370,8 +372,8 @@ LIFECYCLE / CONFIG
     - HTTP: /api/health (test), /api/config/thresholds (sync). OkHttp 4s timeouts.
   PreferencesManager
     - SharedPreferences file "aiot_emergency_prefs".
-    - Defaults: server 192.168.1.100:8000, safe 37.7749/-122.4194, radius 100 m,
-      gforce 25.0, HR 115.0, fake HR 145, safe zone enabled.
+    - Defaults: server 192.168.1.100:8000, safe zone UNSET (NaN, no dummy coords),
+      radius 100 m, gforce 25.0, HR 115.0, fake HR 145, safe zone enabled.
     - Double stored as long bits. URL builders:
       http://ip:port, /api/health, /api/config/thresholds,
       ws://.../ws/telemetry?device_id=..., ws://.../ws/signaling?peer=android.
@@ -382,7 +384,9 @@ LIFECYCLE / CONFIG
       EXTRA_GFORCE), ACTION_DIRECT_SOS.
     - startForeground with FOREGROUND_SERVICE_TYPE_LOCATION (API 29+).
     - Accelerometer SENSOR_DELAY_GAME; sends telemetry every 250 ms (4 Hz).
-    - Fused location: PRIORITY_HIGH_ACCURACY, 2500 ms desired / 1000 ms min.
+    - Fused location: PRIORITY_HIGH_ACCURACY (BALANCED if fine permission is
+      absent), 2000 ms desired / 1000 ms min / 0 m; getCurrentLocation() on start.
+      Pushes telemetry immediately on every fix plus a 1 Hz ticker while active.
       Native NETWORK+GPS fallback: 3000 ms / 2 m.
     - Telemetry WS via OkHttp; auto-reconnect every 4 s on failure; queues one
       pending payload when disconnected; parses AGENT_DECISION -> updates synced
@@ -395,18 +399,21 @@ LIFECYCLE / CONFIG
     - Wakeup: PARTIAL_WAKE_LOCK 30 s + high-importance notification channel +
       setFullScreenIntent(pendingIntent, true) + startActivity fallback.
     - Broadcasts local UI updates (BROADCAST_TELEMETRY).
-    - Defaults currentLat/Lon to safe-zone coords until a real GPS fix arrives;
-      inSafeZone defaults true.
+    - Defaults currentLat/Lon to 0.0 and hasRealGpsFix=false until a real OS fix;
+      0,0/missing fixes are rejected (no dummy location), inSafeZone defaults
+      false and distanceToSafeZone defaults Float.MAX_VALUE.
   EmergencyActivity
     - Full-screen intent target; setShowWhenLocked/setTurnScreenOn/
       requestDismissKeyguard; keeps screen on.
-    - Displays intent extras PEAK_GFORCE, HEART_RATE_BPM, LATITUDE, LONGITUDE,
-      IN_SAFE_ZONE.
+    - Displays intent extras PEAK_GFORCE, HEART_RATE_BPM, HAS_GPS_FIX, LATITUDE,
+      LONGITUDE, IN_SAFE_ZONE, SAFE_ZONE_CONFIGURED.
     - Checks CAMERA/RECORD_AUDIO; if missing, sends STATUS:CAMERA_PERMISSION_NOT_GRANTED.
     - Creates SignalingClient + WebRtcClient, starts local camera/mic, creates
       peer connection, starts offer, sends STATUS:CAMERA_CONNECTED.
     - Remote commands: SWITCH_CAMERA, TOGGLE_FLASH/TOGGLE_TORCH,
       REGENERATE_OFFER/REQUEST_STREAM, CANCEL_EMERGENCY/END_CALL.
+    - Local Switch Cam button calls the same WebRtcClient.switchCamera() path;
+      no server round trip is needed (server only relays command to the phone).
     - Cancel sends CANCEL_EMERGENCY and clears notification, then finish().
   WebRtcClient
     - EglBase + SurfaceViewRenderer, PeerConnectionFactory (hardware encoder/
@@ -416,7 +423,10 @@ LIFECYCLE / CONFIG
     - createPeerConnection uses STUN stun:stun.l.google.com:19302, UNIFIED_PLAN,
       GATHER_CONTINUALLY; adds local video+audio tracks (stream label "ARDAMS").
     - startCallAsCaller creates offer and sends via signaling.
-    - switchCamera mirrors renderer; toggleTorch toggles rear-camera torch via
+    - switchCamera mirrors renderer; CameraSwitchHandler callbacks fire on
+      WebRTC's camera thread, so mirroring and caller UI callbacks are posted to
+      the main thread (prevents CalledFromWrongThreadException crashes).
+    - toggleTorch toggles rear-camera torch via
       CameraManager.setTorchMode; close() disposes everything.
   SignalingClient
     - OkHttp WebSocket; parses offer/answer/candidate/command; sends
@@ -501,17 +511,18 @@ Dashboard DOM ids used by JS (grep target): accelerometerChart, heartRateChart,
 --------------------------------------------------------------------------------
 12. DEFAULTS / TUNABLES (single place to reason about behavior)
 --------------------------------------------------------------------------------
-Server agent (server.py lines 77-85):
+Server agent (server.py):
   impact_threshold 25.0 m/s2, hr_threshold_bpm 115.0, sync_window_sec 8.0,
-  safe_lat 37.7749, safe_lon -122.4194, safe_radius_meters 100.0,
+  safe_lat None, safe_lon None (unset until configured), safe_radius_meters 100.0,
   enable_safe_zone True.
-Heartbeat (server.py line 108): 1.0 s; stale-Android threshold 1.2 s (line 112).
+Heartbeat: 1.0 s; stale-Android threshold 1.2 s.
 HR dataset: sample_interval_sec 1.0, baseline_bpm 72.0, jitter +/-0.8.
-Android: gforce 25.0, HR 115.0, radius 100 m, safe 37.7749/-122.4194,
-  fake HR 145, telemetry send 250 ms, fall stillness 2000 ms, wake lock 30 s,
-  WS reconnect 4 s.
+Android: gforce 25.0, HR 115.0, radius 100 m, safe zone UNSET (NaN),
+  fake HR 145, telemetry send 250 ms + 1 s GPS ticker while active,
+  fall stillness 2000 ms, wake lock 30 s, WS reconnect 4 s.
 Dashboard defaults: motionThreshold 25.0, hrThresholdBpm 115.0,
-  safeLat/Lon 37.7749/-122.4194, radius 100, chart window 50 samples.
+  safeLat/Lon null (from /api/health or INITIAL_STATE), radius 100,
+  chart window 50 samples.
 Safe zone logic duplication: server Haversine (decision_agent) AND Android
   Location.distanceBetween (SafeZoneHelper) AND dashboard radar math (app.js).
 
@@ -639,8 +650,10 @@ WebRTC command strings are duplicated in:
   app.js :: initControls / handleSignalingMessage,
   EmergencyActivity.kt :: onRemoteCommandReceived,
   server.py :: ws_signaling_endpoint, SignalingClient.kt.
-Safe-zone defaults (37.7749/-122.4194, 100 m) are duplicated in:
-  server.py, PreferencesManager.kt, app.js, index.html (Jinja context).
+Safe zone is UNSET by default (no dummy coords) in server.py,
+  PreferencesManager.kt (NaN), and app.js (null); radius default 100 m is shared.
+  GPS fixes flow: FusedLocation/native -> TelemetryData(has_gps_fix) ->
+  server _normalize_location() -> dashboard; 0,0/missing is dropped.
 
 --------------------------------------------------------------------------------
 17. TOKEN-SAVING READING GUIDE

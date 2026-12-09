@@ -17,18 +17,21 @@ let isEmergencyActive = false;
 let isSirenMuted = false;
 let audioContext = null;
 let sirenOscillator = null;
+let sirenAutoStopTimer = null;
+let sirenArmed = true; // one short beep burst per emergency session; re-armed on dismiss
 let isDatasetPlaying = true;
 
 // Thresholds
 let motionThreshold = 25.0;
 let hrThresholdBpm = 115.0;
 
-// Telemetry & Map Coordinates
-let currentDeviceLat = 37.7749;
-let currentDeviceLon = -122.4194;
-let safeZoneLat = 37.7749;
-let safeZoneLon = -122.4194;
+// Telemetry & Map Coordinates (null until a real GPS fix arrives — no dummy fallback)
+let currentDeviceLat = null;
+let currentDeviceLon = null;
+let safeZoneLat = null;
+let safeZoneLon = null;
 let safeZoneRadius = 100;
+let safeZoneConfigured = false;
 
 // Charts
 let accelChart = null;
@@ -47,16 +50,29 @@ let deviceMarker = null;
 let safeZoneCircle = null;
 let isMapAvailable = false;
 
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
     motionThreshold = parseFloat(document.getElementById('inputMotionThresh').value) || 25.0;
     hrThresholdBpm = parseFloat(document.getElementById('inputHrThresh').value) || 115.0;
 
+    await loadServerConfig();
     initCharts();
     initOpenStreetMap();
+    updateSafeZoneUI();
     initWebSockets();
     initControls();
     loadPastDecisions();
 });
+
+async function loadServerConfig() {
+    try {
+        const res = await fetch('/api/health');
+        if (!res.ok) return;
+        const cfg = await res.json();
+        applySafeZoneConfig(cfg.safe_zone);
+    } catch (err) {
+        console.warn("Server config unavailable:", err);
+    }
+}
 
 // ---------------- 1. Charts Initialization ----------------
 
@@ -214,31 +230,23 @@ function initOpenStreetMap() {
     try {
         if (typeof L === 'undefined') throw new Error("Leaflet not loaded");
 
-        map = L.map('map', { zoomControl: true, attributionControl: true })
-            .setView([safeZoneLat, safeZoneLon], 16);
+        map = L.map('map', { zoomControl: true, attributionControl: true });
 
         L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
             maxZoom: 19,
             attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank">OpenStreetMap</a>'
         }).addTo(map);
 
-        safeZoneCircle = L.circle([safeZoneLat, safeZoneLon], {
-            color: '#00e676',
-            fillColor: '#00e676',
-            fillOpacity: 0.18,
-            radius: safeZoneRadius
-        }).addTo(map).bindPopup("Safe Zone (Campus / Home)");
+        if (safeZoneConfigured) {
+            map.setView([safeZoneLat, safeZoneLon], 16);
+            drawSafeZone();
+        } else {
+            // Neutral world view until a real device fix or safe zone exists.
+            map.setView([20, 0], 2);
+        }
 
-        const deviceIcon = L.divIcon({
-            className: 'custom-map-pin',
-            html: `<div style="background-color:#00e5ff; width:16px; height:16px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 10px #00e5ff;"></div>`,
-            iconSize: [16, 16],
-            iconAnchor: [8, 8]
-        });
-
-        deviceMarker = L.marker([currentDeviceLat, currentDeviceLon], { icon: deviceIcon })
-            .addTo(map).bindPopup("Android Client Device");
-
+        // The device marker is created lazily on the first real GPS fix.
+        deviceMarker = null;
         isMapAvailable = true;
         document.getElementById('offlineRadar').style.display = 'none';
     } catch (err) {
@@ -249,8 +257,59 @@ function initOpenStreetMap() {
     }
 }
 
+function applySafeZoneConfig(zone) {
+    if (!zone || zone.lat === null || zone.lat === undefined ||
+        zone.lon === null || zone.lon === undefined) {
+        safeZoneConfigured = false;
+        safeZoneLat = null;
+        safeZoneLon = null;
+        return;
+    }
+
+    safeZoneLat = Number(zone.lat);
+    safeZoneLon = Number(zone.lon);
+    safeZoneRadius = Number(zone.radius_m ?? safeZoneRadius);
+    safeZoneConfigured = Number.isFinite(safeZoneLat) && Number.isFinite(safeZoneLon);
+}
+
+function drawSafeZone() {
+    if (!map || !safeZoneConfigured) return;
+    if (!safeZoneCircle) {
+        safeZoneCircle = L.circle([safeZoneLat, safeZoneLon], {
+            color: '#00e676',
+            fillColor: '#00e676',
+            fillOpacity: 0.18,
+            radius: safeZoneRadius
+        }).addTo(map).bindPopup("Safe Zone");
+    } else {
+        safeZoneCircle.setLatLng([safeZoneLat, safeZoneLon]);
+        safeZoneCircle.setRadius(safeZoneRadius);
+    }
+}
+
+function updateSafeZoneUI() {
+    const display = document.getElementById('safeZoneDisplay');
+    if (display) {
+        display.innerText = safeZoneConfigured
+            ? `${safeZoneLat.toFixed(4)}, ${safeZoneLon.toFixed(4)}`
+            : 'Not set';
+    }
+    drawSafeZone();
+}
+
+function makeDeviceIcon(inSafeZone) {
+    const pinColor = inSafeZone ? '#00e676' : '#00e5ff';
+    return L.divIcon({
+        className: 'custom-map-pin',
+        html: `<div style="background-color:${pinColor}; width:16px; height:16px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 10px ${pinColor};"></div>`,
+        iconSize: [16, 16],
+        iconAnchor: [8, 8]
+    });
+}
+
 function updateMap(lat, lon, inSafeZone) {
-    if (!lat || !lon || (lat === 0 && lon === 0)) {
+    const hasFix = Number.isFinite(lat) && Number.isFinite(lon) && !(lat === 0 && lon === 0);
+    if (!hasFix) {
         document.getElementById('currentGpsCoords').innerText = "Acquiring GPS fix…";
         return;
     }
@@ -259,15 +318,19 @@ function updateMap(lat, lon, inSafeZone) {
     currentDeviceLon = lon;
     document.getElementById('currentGpsCoords').innerText = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
 
-    if (isMapAvailable && map && deviceMarker) {
-        deviceMarker.setLatLng([lat, lon]);
-        const pinColor = inSafeZone ? '#00e676' : '#ff1744';
-        deviceMarker.setIcon(L.divIcon({
-            className: 'custom-map-pin',
-            html: `<div style="background-color:${pinColor}; width:16px; height:16px; border-radius:50%; border:2px solid #fff; box-shadow:0 0 10px ${pinColor};"></div>`,
-            iconSize: [16, 16],
-            iconAnchor: [8, 8]
-        }));
+    if (isMapAvailable && map) {
+        if (!deviceMarker) {
+            // First real fix: create the marker and center the map on it once.
+            deviceMarker = L.marker([lat, lon], { icon: makeDeviceIcon(inSafeZone) })
+                .addTo(map).bindPopup("Android Client Device");
+            map.setView([lat, lon], 17);
+        } else {
+            deviceMarker.setLatLng([lat, lon]);
+            deviceMarker.setIcon(makeDeviceIcon(inSafeZone));
+            if (!map.getBounds().contains([lat, lon])) {
+                map.panInside([lat, lon], { animate: true });
+            }
+        }
     } else {
         updateOfflineRadar(lat, lon, inSafeZone);
     }
@@ -291,13 +354,22 @@ function updateMap(lat, lon, inSafeZone) {
 function updateOfflineRadar(lat, lon, inSafeZone) {
     const pin = document.getElementById('radarDevicePin');
     if (!pin) return;
-    const dLat = (lat - safeZoneLat) * 111000;
-    const dLon = (lon - safeZoneLon) * 111000 * Math.cos(safeZoneLat * Math.PI / 180);
-    const scale = 100 / 200;
-    const posX = Math.max(-100, Math.min(100, dLon * scale));
-    const posY = Math.max(-100, Math.min(100, -dLat * scale));
-    pin.style.left = `calc(50% + ${posX}px)`;
-    pin.style.top = `calc(50% + ${posY}px)`;
+    const hasFix = Number.isFinite(lat) && Number.isFinite(lon) && !(lat === 0 && lon === 0);
+    if (!hasFix) return;
+
+    if (safeZoneConfigured) {
+        const dLat = (lat - safeZoneLat) * 111000;
+        const dLon = (lon - safeZoneLon) * 111000 * Math.cos(safeZoneLat * Math.PI / 180);
+        const scale = 100 / 200;
+        const posX = Math.max(-100, Math.min(100, dLon * scale));
+        const posY = Math.max(-100, Math.min(100, -dLat * scale));
+        pin.style.left = `calc(50% + ${posX}px)`;
+        pin.style.top = `calc(50% + ${posY}px)`;
+    } else {
+        // Without a configured safe zone, show the device centered in the radar.
+        pin.style.left = '50%';
+        pin.style.top = '50%';
+    }
     pin.style.backgroundColor = inSafeZone ? '#00e676' : '#ff1744';
 }
 
@@ -390,10 +462,25 @@ function handleDashboardMessage(msg) {
         return;
     }
 
+    if (msg.type === "CONFIG_UPDATE") {
+        applySafeZoneConfig({
+            lat: msg.safe_lat,
+            lon: msg.safe_lon,
+            radius_m: msg.safe_radius,
+        });
+        updateSafeZoneUI();
+        return;
+    }
+
     if (msg.type === "LIVE_TELEMETRY" || msg.type === "INITIAL_STATE") {
         const t = msg.telemetry || {};
         const d = msg.decision || {};
         const hr = msg.hr_sample;
+
+        if (msg.type === "INITIAL_STATE" && msg.safe_zone) {
+            applySafeZoneConfig(msg.safe_zone);
+            updateSafeZoneUI();
+        }
 
         if (msg.android_connected !== undefined) {
             setAndroidConnectionStatus(msg.android_connected, t.device_id, msg.client_ip);
@@ -429,8 +516,11 @@ function handleDashboardMessage(msg) {
 
         if (t.latitude !== undefined && t.longitude !== undefined) {
             updateMap(t.latitude, t.longitude, t.in_safe_zone);
-            if (t.distance_to_safe_zone_m !== undefined && t.distance_to_safe_zone_m < 999999) {
+            if (t.distance_to_safe_zone_m !== undefined &&
+                t.distance_to_safe_zone_m >= 0 && t.distance_to_safe_zone_m < 999999) {
                 document.getElementById('distanceDisplay').innerText = `Distance: ${Math.round(t.distance_to_safe_zone_m)} m`;
+            } else {
+                document.getElementById('distanceDisplay').innerText = 'Distance: -- m';
             }
         }
 
@@ -459,10 +549,17 @@ function handleAgentDecision(d) {
         document.getElementById('valPeakG').innerText = `${d.g_force.toFixed(1)} m/s²`;
         document.getElementById('hudGForce').innerText = `Impact: ${d.g_force.toFixed(1)} m/s²`;
         document.getElementById('hudHr').innerText = `Heart Rate: ${(d.heart_rate_bpm || 0).toFixed(0)} BPM`;
-        document.getElementById('hudLocation').innerText = `GPS: ${d.latitude.toFixed(4)}, ${d.longitude.toFixed(4)}`;
+        document.getElementById('hudLocation').innerText =
+            (d.latitude !== null && d.latitude !== undefined &&
+             d.longitude !== null && d.longitude !== undefined)
+                ? `GPS: ${Number(d.latitude).toFixed(4)}, ${Number(d.longitude).toFixed(4)}`
+                : 'GPS: acquiring fix…';
 
         document.getElementById('webrtcCallCard').classList.add('alarm-active');
-        playEmergencySiren();
+        if (sirenArmed) {
+            sirenArmed = false;
+            playEmergencySiren();
+        }
 
         const video = document.getElementById('remoteVideo');
         if (video.style.display !== 'block') {
@@ -647,6 +744,7 @@ function sendRemoteCommand(action) {
 function endEmergencyCall() {
     isEmergencyActive = false;
     stopEmergencySiren();
+    sirenArmed = true; // a future alert gets its own short beep burst
     if (peerConnection) { peerConnection.close(); peerConnection = null; }
     if (localAdminStream) { localAdminStream.getTracks().forEach(t => t.stop()); localAdminStream = null; }
 
@@ -666,29 +764,54 @@ function playEmergencySiren() {
         if (!audioContext) audioContext = new (window.AudioContext || window.webkitAudioContext)();
         if (sirenOscillator) return;
 
+        const now = audioContext.currentTime;
+        const SIREN_MAX_SECONDS = 3.0; // never annoy the operator for longer than this
+        const BEEP_ON = 0.16;
+        const BEEP_GAP = 0.10;
+        const BEEP_COUNT = 3;          // quick "BEEP BEEP BEEP" burst (~0.8 s)
+
         sirenOscillator = audioContext.createOscillator();
         const gainNode = audioContext.createGain();
-        sirenOscillator.type = 'sawtooth';
-        gainNode.gain.setValueAtTime(0.18, audioContext.currentTime);
+        sirenOscillator.type = 'square';
+        gainNode.gain.setValueAtTime(0.0001, now);
 
-        const now = audioContext.currentTime;
-        sirenOscillator.frequency.setValueAtTime(700, now);
-        for (let i = 0; i < 20; i++) {
-            sirenOscillator.frequency.exponentialRampToValueAtTime(1200, now + (i * 0.8) + 0.4);
-            sirenOscillator.frequency.exponentialRampToValueAtTime(700, now + (i * 0.8) + 0.8);
+        let t = now;
+        for (let i = 0; i < BEEP_COUNT; i++) {
+            sirenOscillator.frequency.setValueAtTime(i % 2 === 0 ? 880 : 660, t);
+            gainNode.gain.exponentialRampToValueAtTime(0.22, t + 0.012);
+            gainNode.gain.exponentialRampToValueAtTime(0.0001, t + BEEP_ON);
+            t += BEEP_ON + BEEP_GAP;
         }
 
+        const endAt = Math.min(now + SIREN_MAX_SECONDS, t);
         sirenOscillator.connect(gainNode);
         gainNode.connect(audioContext.destination);
-        sirenOscillator.start();
+        sirenOscillator.start(now);
+        sirenOscillator.stop(endAt);
+
+        // Clear the reference shortly after the scheduled stop so the next alert
+        // can create a fresh oscillator.
+        if (sirenAutoStopTimer) clearTimeout(sirenAutoStopTimer);
+        sirenAutoStopTimer = setTimeout(() => {
+            if (sirenOscillator) {
+                try { sirenOscillator.disconnect(); } catch (e) {}
+                sirenOscillator = null;
+            }
+            sirenAutoStopTimer = null;
+        }, Math.ceil((endAt - now) * 1000) + 150);
     } catch (e) {
         console.warn("Audio siren error:", e);
     }
 }
 
 function stopEmergencySiren() {
+    if (sirenAutoStopTimer) {
+        clearTimeout(sirenAutoStopTimer);
+        sirenAutoStopTimer = null;
+    }
     if (sirenOscillator) {
-        try { sirenOscillator.stop(); sirenOscillator.disconnect(); } catch (e) {}
+        try { sirenOscillator.stop(); } catch (e) {}
+        try { sirenOscillator.disconnect(); } catch (e) {}
         sirenOscillator = null;
     }
 }
@@ -769,27 +892,35 @@ function initControls() {
     });
 
     document.getElementById('btnUpdateSafeZone').addEventListener('click', async () => {
-        if (currentDeviceLat && currentDeviceLon && currentDeviceLat !== 0) {
-            safeZoneLat = currentDeviceLat;
-            safeZoneLon = currentDeviceLon;
-            if (safeZoneCircle) safeZoneCircle.setLatLng([safeZoneLat, safeZoneLon]);
-            document.getElementById('safeZoneDisplay').innerText = `${safeZoneLat.toFixed(4)}, ${safeZoneLon.toFixed(4)}`;
-            await fetch('/api/config/safezone', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ latitude: safeZoneLat, longitude: safeZoneLon, radius_meters: safeZoneRadius, enabled: true })
-            });
+        if (currentDeviceLat === null || currentDeviceLon === null ||
+            (currentDeviceLat === 0 && currentDeviceLon === 0)) {
+            alert("Waiting for a real device GPS fix before setting the safe zone.");
+            return;
         }
+        safeZoneLat = currentDeviceLat;
+        safeZoneLon = currentDeviceLon;
+        safeZoneConfigured = true;
+        updateSafeZoneUI();
+        await fetch('/api/config/safezone', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ latitude: safeZoneLat, longitude: safeZoneLon, radius_meters: safeZoneRadius, enabled: true })
+        });
     });
 
-    // Backend-Evaluated Simulation Suite
+    // Backend-Evaluated Simulation Suite (uses real device coords when available)
+    function simLat() { return currentDeviceLat ?? safeZoneLat ?? 0; }
+    function simLon() { return currentDeviceLon ?? safeZoneLon ?? 0; }
+    function safeLat() { return safeZoneConfigured ? safeZoneLat : simLat(); }
+    function safeLon() { return safeZoneConfigured ? safeZoneLon : simLon(); }
+
     document.getElementById('simSyncedEmergency').addEventListener('click', () => runBackendSimulation({
         type: "FALL_TRIGGER",
         g_force: 32.4,
         heart_rate_bpm: 148.0,
         hrv_rmssd_ms: 10.5,
         accel_x: 18.2, accel_y: 12.1, accel_z: 23.8,
-        latitude: 37.7850, longitude: -122.4050,
+        latitude: simLat(), longitude: simLon(),
         in_safe_zone: false,
         trigger_source: "MANUAL_TEST"
     }));
@@ -800,7 +931,7 @@ function initControls() {
         heart_rate_bpm: 74.0,
         hrv_rmssd_ms: 38.2,
         accel_x: 16.0, accel_y: 10.4, accel_z: 23.2,
-        latitude: 37.7850, longitude: -122.4050,
+        latitude: simLat(), longitude: simLon(),
         in_safe_zone: false,
         trigger_source: "MANUAL_TEST"
     }));
@@ -811,7 +942,7 @@ function initControls() {
         heart_rate_bpm: 142.0,
         hrv_rmssd_ms: 12.1,
         accel_x: 12.0, accel_y: 8.5, accel_z: 22.1,
-        latitude: safeZoneLat, longitude: safeZoneLon,
+        latitude: safeLat(), longitude: safeLon(),
         in_safe_zone: true,
         trigger_source: "MANUAL_TEST"
     }));
@@ -822,7 +953,7 @@ function initControls() {
         heart_rate_bpm: 84.0,
         hrv_rmssd_ms: 33.0,
         accel_x: 1.2, accel_y: 2.1, accel_z: 10.8,
-        latitude: currentDeviceLat, longitude: currentDeviceLon,
+        latitude: simLat(), longitude: simLon(),
         in_safe_zone: true,
         trigger_source: "AUTO_SENSOR"
     }));

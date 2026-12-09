@@ -1,0 +1,982 @@
+================================================================================
+ AIoT EMERGENCY SYSTEM — IMPROVEMENT ROADMAP / TODO
+ Last updated: 2026-12-07
+ Shared context: PROJECT_CONTEXT_MAP.txt  (read this first; keep it updated)
+ Goal: multi-device operations, stronger reasoning, better web + mobile UX
+ Team: Person A = Server/AI, Person B = Web Dashboard + Android
+================================================================================
+
+HOW TO USE THIS FILE
+--------------------
+[ ] not done   [~] in progress   [x] done
+P0 = required for the multi-device demo
+P1 = should-have / production quality
+P2 = nice-to-have / later
+S = small (< half day)   M = 1-2 days   L = 3-5 days
+
+Rules:
+  1. CONTRACT FIRST. Section 3 is the shared API/WS/DB contract. Do not change it
+     unilaterally; both people must agree before code is written.
+  2. FILE OWNERSHIP. Person A owns the Python server files. Person B owns the web
+     dashboard and Android app. Do not edit the other person's files without a
+     quick agreement (avoids merge conflicts).
+  3. AI MODELS. Every work session should start by loading:
+       PROJECT_CONTEXT_MAP.txt + todo.txt + Section 3 of this file.
+     Tell the model which track it is working on. Keep changes scoped to that
+     track. Update this file as tasks complete.
+  4. Keep the project small. Do not add a new Python module unless a file would
+     otherwise exceed ~400-500 lines and the split is clearly justified. Prefer
+     extending server.py / decision_agent.py / database.py. New tests and docs
+     are fine.
+  5. At the end of every structural change, update PROJECT_CONTEXT_MAP.txt so
+     the next AI session does not have to re-scan the whole repo.
+
+================================================================================
+0. EXECUTIVE SUMMARY
+================================================================================
+The app currently works as a single-device demo:
+  - one Android phone streams telemetry to one server,
+  - the server keeps one global latest telemetry/decision,
+  - the dashboard shows one device,
+  - the reasoning agent keeps one global temporal state.
+
+The next major version must be a multi-device operations console:
+  - First screen = device list.
+  - Emergency device jumps to the top, flashes, and plays a BEEP-BEEP alarm.
+  - Admin clicks a device to open its charts, map, WebRTC stream and controls.
+  - Each device has isolated reasoning state, thresholds, safe zone and audit log.
+
+Biggest current blockers (must fix for multi-device):
+  1. server.py uses global `latest_telemetry` / `latest_decision` / single
+     `latest_webrtc_offer`; all dashboards see the same device.
+  2. decision_agent.py keeps global last_motion_spike / last_high_hr / cooldown
+     state; two phones would corrupt each other's reasoning.
+  3. app.js is single-device: global chart arrays, one map marker, one
+     peerConnection, one `isEmergencyActive`, one set of thresholds.
+  4. Android `getDeviceId()` returns `Build.MANUFACTURER_Build.MODEL`; two
+     identical phones collide. Must become a persisted UUID + display name.
+  5. `decisions` table has no `device_id` column.
+  6. Reasoning is too eager: "high HR + any motion outside safe zone" can fire
+     on jogging/exercise. It needs a proper fall signature + false-positive
+     guards.
+  7. No automated tests / CI.
+  8. SQLite writes happen inline in async WS handlers; fine for one device,
+     risky at 10 devices x 4 Hz.
+  9. Dashboard uses innerHTML with decision text; user-controlled device names
+     would create an XSS risk. Escape everything.
+ 10. No alarm acknowledgement model (needed for "beep until acknowledged").
+
+Definition of success:
+  - 5 simulated devices visible in the list.
+  - One device triggers an emergency: it moves to the top, flashes, and beeps.
+  - Admin acknowledges it: beep/flash stop for that device, red status remains.
+  - Admin opens the device: charts, map, decision log and WebRTC are scoped to
+    that device.
+  - Other devices keep reporting normally and are unaffected.
+  - Reasoning v2 correctly withholds on exercise/safe-zone/phone-drop cases.
+
+================================================================================
+1. MILESTONES
+================================================================================
+M0  Contract + device identity + DB migration plan            (both, 1-2 days)
+M1  Multi-device backend + first-screen device list + alarm   (P0, demo milestone)
+M2  Reasoning engine v2 + per-device state + false-positive fixes
+M3  Full web detail console (charts/map/WebRTC/history/controls)
+M4  Android UX, telemetry enrichment, reliability, emergency fallback
+M5  Hardening: tests, performance, security, E2E demo, docs
+
+================================================================================
+2. SHARED PHASE 0 — CONTRACT + DEVICE IDENTITY (do together)
+================================================================================
+[ ] P0 S  Agree on the device identity model.
+         - `device_id`: stable UUID persisted on Android (survives reinstall?
+           decide: use ANDROID_ID + app-specific salt, or a generated UUID in
+           SharedPreferences; document the trade-off).
+         - `display_name`: human name, editable from the app and dashboard.
+         - `model`, `app_version`, `os_version`: sent in telemetry/heartbeat.
+         - Server registry key: `device_id`. Never key by model name.
+[ ] P0 S  Agree on status values: ONLINE | WATCH | EMERGENCY | OFFLINE |
+         ACKNOWLEDGED. Define stale timeout (suggest 10 s) and reconnect rules.
+[ ] P0 S  Agree on alert lifecycle:
+         MONITORING -> WATCH -> EMERGENCY -> ACKNOWLEDGED -> RESOLVED
+         (OFFLINE is orthogonal and can happen in any state).
+[ ] P0 M  Freeze the REST contract in Section 3.1.
+[ ] P0 M  Freeze the WebSocket message contract in Section 3.2.
+[ ] P0 M  Freeze the DB schema/migration in Section 3.3.
+[ ] P0 S  Freeze the per-device agent interface in Section 3.4.
+[ ] P0 S  Create a tiny mock-data fixture (2-5 fake devices) that both tracks
+         can use. Keep it in the dashboard JS or a `MOCK_DEVICES` constant in a
+         test-only file; do not add a production Python module for it.
+[ ] P0 S  Agree on branches: `feature/backend-multidevice`,
+         `feature/web-multidevice`, `feature/android-telemetry`, etc.
+[ ] P0 S  Agree on code review: each person reviews the other's PR before merge.
+
+PHASE 0 DONE WHEN:
+  - Section 3 is agreed and written down here.
+  - Both tracks can work against mock data without blocking each other.
+  - DB migration is written down (not necessarily implemented yet).
+
+================================================================================
+3. SHARED CONTRACT (source of truth — keep this section current)
+================================================================================
+3.1 REST API
+------------
+Keep existing endpoints working during the transition.
+Add/confirm:
+
+GET  /api/health
+  -> { status, server_ip, all_ips, port, device_count, active_hr_scenario,
+       impact_threshold, hr_threshold_bpm, uptime_s }
+
+GET  /api/devices
+  -> [{
+       device_id, display_name, model, app_version,
+       status, last_seen, first_seen,
+       alert_state, acknowledged, acknowledged_at,
+       hr_bpm, g_force, in_safe_zone, distance_to_safe_m,
+       battery_pct, charging, network_type, latitude, longitude,
+       current_decision
+     }, ...]
+  Sort server-side is optional; the UI must sort anyway.
+
+GET  /api/devices/{device_id}
+  -> { device: {...}, telemetry: {...}, decision: {...},
+       recent_decisions: [...], recent_telemetry: [...], settings: {...} }
+
+GET  /api/devices/{device_id}/history?limit=100
+  -> { telemetry: [...], decisions: [...] }
+
+POST /api/devices/{device_id}/ack
+  body: { acknowledged_by?: string }
+  -> { status: "ok", acknowledged_at }
+
+POST /api/devices/{device_id}/resolve
+  body: { resolved_by?: string, note?: string }
+  -> { status: "ok", resolved_at }
+
+POST /api/devices/{device_id}/rename
+  body: { display_name }
+  -> { status: "ok", device: {...} }
+
+POST /api/devices/{device_id}/settings
+  body: { safe_lat, safe_lon, safe_radius_m, safe_zone_enabled,
+          impact_threshold, hr_threshold_bpm }
+  -> { status: "ok", settings: {...} }
+
+POST /api/devices/{device_id}/command
+  body: { action }  -> route only to that device's signaling socket
+
+POST /api/devices/{device_id}/simulate
+  body: SimulationRequest -> run the agent for that device only
+
+Legacy (keep for one release, add optional ?device_id=):
+  GET  /api/decisions, GET /api/telemetry
+  POST /api/config/safezone, POST /api/config/thresholds, POST /api/simulate,
+  POST /api/command
+
+3.2 WebSocket messages
+----------------------
+Android telemetry WS:
+  /ws/telemetry?device_id=<id>
+  - server associates the socket with device_id.
+  - payload must include device_id; reject mismatches.
+  - ACK unchanged but device-scoped:
+    { type: "AGENT_DECISION", device_id, synced_hr_bpm, hr_source,
+      agent_state, action, decision }
+
+Dashboard WS:
+  /ws/dashboard
+  On connect:
+    DEVICE_SNAPSHOT  { devices: [<device summary>...], server_time }
+  On each telemetry/decision:
+    DEVICE_UPDATE    { device_id, telemetry, decision, hr_sample,
+                       status, alert_state, last_seen }
+  On new emergency:
+    DEVICE_ALERT     { device_id, severity, decision,
+                       alarm: { pattern: "BEEP_BEEP", repeat: true } }
+  On ack:
+    DEVICE_ACK       { device_id, acknowledged_at, acknowledged_by }
+  On resolve/clear:
+    DEVICE_CLEARED   { device_id, resolved_at, reason }
+  Optional heartbeat:
+    SERVER_TICK      { server_time }
+  Keep existing messages during transition; add device_id to every one.
+
+Signaling WS:
+  Android:   /ws/signaling?peer=android&device_id=<id>
+  Dashboard: /ws/signaling?peer=dashboard&device_id=<id>
+             or connect once and send { type: "select_device", device_id }.
+  Server stores per-device offers and relays only to sockets for that device.
+  Commands must include target device_id.
+  Actions: SWITCH_CAMERA, TOGGLE_FLASH/TOGGLE_TORCH, REQUEST_STREAM,
+           REGENERATE_OFFER, CANCEL_EMERGENCY, END_CALL,
+           STATUS:CAMERA_CONNECTED, STATUS:CAMERA_PERMISSION_NOT_GRANTED.
+
+3.3 Database
+------------
+Add:
+  devices (
+    device_id TEXT PRIMARY KEY,
+    display_name TEXT,
+    model TEXT,
+    app_version TEXT,
+    first_seen TEXT,
+    last_seen TEXT,
+    acknowledged_at TEXT,
+    resolved_at TEXT,
+    notes TEXT,
+    pinned INTEGER DEFAULT 0
+  )
+
+  device_settings (
+    device_id TEXT PRIMARY KEY,
+    safe_lat REAL, safe_lon REAL, safe_radius_m REAL, safe_zone_enabled INTEGER,
+    impact_threshold REAL, hr_threshold_bpm REAL,
+    updated_at TEXT
+  )
+
+  alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id TEXT NOT NULL,
+    state TEXT NOT NULL,
+    confidence REAL,
+    risk_score REAL,
+    created_at TEXT,
+    acknowledged_at TEXT,
+    resolved_at TEXT,
+    feedback TEXT,              -- "TRUE_ALARM" | "FALSE_ALARM" | NULL
+    reasoning TEXT,
+    features_json TEXT
+  )
+
+Change:
+  decisions: ADD COLUMN device_id TEXT NOT NULL DEFAULT 'unknown';
+  telemetry_logs: already has device_id; add sensor-quality columns as needed.
+  Add indexes: (device_id, timestamp), (device_id, id), (state, created_at).
+  Add retention: prune telemetry/decisions older than N days (configurable).
+  Use WAL mode: PRAGMA journal_mode=WAL.
+
+3.4 Per-device agent interface
+------------------------------
+Current decision_agent.py keeps global temporal state. Refactor to either:
+  A) a DeviceReasoner instance per device, or
+  B) a stateless evaluate(telemetry, state) with a ReasoningState object.
+Recommended: B, because the server can keep state in the device registry and
+serialize it for tests.
+
+  @dataclass
+  class ReasoningState:
+      last_motion_spike_ts: float = 0.0
+      last_motion_spike_g: float = 0.0
+      last_high_hr_ts: float = 0.0
+      last_high_hr_bpm: float = 0.0
+      last_emergency_ts: float = 0.0
+      last_logged_non_emergency_ts: float = 0.0
+      stage: str = "MONITORING"
+      baseline_hr: float = 72.0
+      recent_hr: deque
+      recent_g: deque
+
+  evaluate(telemetry: dict, state: ReasoningState) -> dict
+  - No global mutable state inside the agent.
+  - Two devices must be able to run interleaved without affecting each other.
+
+3.5 Settings scope
+------------------
+Decide and document:
+  - Are thresholds/safe zone global or per-device? Recommended: per-device,
+    with server defaults. The dashboard and Android app must both know.
+  - The Android app currently has its own safe zone/thresholds and the server
+    has separate ones. For multi-device, the server should be the source of
+    truth, or both must sync explicitly. Decide in Phase 0.
+
+================================================================================
+4. TRACK A — PERSON A: SERVER + AI REASONING
+================================================================================
+Owned files:
+  opensuse-server/server.py
+  opensuse-server/decision_agent.py
+  opensuse-server/database.py
+  opensuse-server/test_*.py / tests/ (new)
+  opensuse-server/requirements.txt
+  opensuse-server/run_server.sh
+Do not edit: templates/, static/, android-app/ (Person B owns those).
+Coordinate if a change requires a new telemetry field or WS message.
+
+4.1 Multi-device registry (P0, L)
+---------------------------------
+[ ] Replace global `latest_telemetry`, `latest_decision`, `last_android_packet_time`
+    with a `DeviceState` registry keyed by `device_id`.
+[ ] DeviceState fields:
+      device_id, display_name, model, app_version, first_seen, last_seen,
+      telemetry, decision, hr_sample, status, alert_state, acknowledged_at,
+      resolved_at, reasoning_state, safe_zone, thresholds,
+      telemetry_sockets[], signaling_sockets[], webrtc_offer, client_ip.
+[ ] On telemetry WS connect, read `?device_id=` and bind the socket.
+[ ] On each packet, validate `payload.device_id` and update that device only.
+[ ] Broadcast DEVICE_UPDATE for that device (not a global "latest").
+[ ] Mark device OFFLINE after a configurable stale timeout; broadcast status.
+[ ] Keep a small in-memory ring buffer per device for chart replay (last ~300
+    samples) so the dashboard can render history immediately.
+[ ] Add `GET /api/devices` and `GET /api/devices/{id}`.
+[ ] Add ack/resolve/rename/settings/command/simulate endpoints.
+[ ] Preserve old single-device endpoints for one release.
+
+4.2 Per-device reasoning integration (P0, M)
+--------------------------------------------
+[ ] Implement the `ReasoningState` interface from Section 3.4.
+[ ] Store one ReasoningState per DeviceState.
+[ ] Ensure no cross-device leakage (write a two-device isolation test).
+[ ] Per-device thresholds/safe zone from device_settings, falling back to
+    server defaults.
+[ ] Per-device emergency cooldown and logging throttle.
+[ ] Manual SOS overrides per device only.
+
+4.3 Reasoning engine v2 (P0, L)
+-------------------------------
+Current logic (decision_agent.py evaluate, ~lines 99-267):
+  - motion spike = g_force >= threshold OR type == FALL_TRIGGER
+  - high HR = HR >= threshold
+  - synced = both within 8 s
+  - outside safe zone -> TRUE_EMERGENCY
+Problems:
+  - Jogging/exercise = high HR + motion -> false emergency outside safe zone.
+  - "Motion" is just a G threshold; no fall signature.
+  - Confidence is ad hoc; no explainable risk breakdown.
+  - State is global, not per device.
+
+[ ] P0 M  Feature extraction (pure functions, easily testable):
+          - impact_peak_g, impact_impulse (area over threshold),
+            impact_duration_ms, free_fall_detected, post_impact_stillness,
+            orientation_change (if gyro/rotation available),
+            jerk (dG/dt), motion_rhythmicity (exercise vs impact),
+            hr_delta_from_baseline, hr_trend, hrv_rmssd, hr_recovery,
+            activity_label, gps_speed, gps_accuracy, distance_to_safe_zone,
+            sensor_quality, time_since_last_fix.
+[ ] P0 M  Risk score 0-100 with sub-scores:
+          impact_score + stillness_score + vital_score + context_score
+          - impact_score: peak/impulse above threshold
+          - stillness_score: post-impact immobility
+          - vital_score: HR delta/trend/HRV
+          - context_score: outside safe zone, no recent exercise pattern
+          Expose the breakdown in the decision dict and DB (`features_json`).
+[ ] P0 M  State machine with hysteresis:
+          MONITORING -> WATCH -> SUSPECTED -> EMERGENCY -> RESOLVED
+          - WATCH: elevated HR only
+          - SUSPECTED: impact or motion + HR sync, awaiting stillness
+          - EMERGENCY: impact signature + vitals + context confirmed
+          - RESOLVED: admin ack/resolve, cancel, or timeout
+          - Debounce/cooldown; never re-fire every packet.
+[ ] P0 M  Exercise false-positive guard:
+          - Require a fall-like impact signature (free-fall or sharp peak +
+            post-impact stillness) OR explicit FALL_TRIGGER from Android.
+          - Treat sustained rhythmic motion + elevated HR as EXERCISE/WATCH,
+            not EMERGENCY, unless an impact signature is present.
+          - Add a test using the HIGH_EXERTION_JOG dataset profile.
+[ ] P0 M  Phone-drop guard:
+          - Impact + stillness is not automatically a fall. Use orientation
+            change, impact height estimate (if available), and a short
+            "user interaction" grace period. At minimum, document the
+            limitation and require a follow-up motion/HR correlation.
+[ ] P1 M  Safe-zone logic:
+          - Per-device safe zone.
+          - Use GPS accuracy in the decision (poor accuracy -> lower confidence).
+          - If coordinates are missing/stale, do not silently treat as outside.
+[ ] P1 M  Confidence calibration:
+          - Map risk score to confidence with documented bands.
+          - Include `factors` list in the decision for the UI.
+[ ] P1 M  Admin feedback loop:
+          - Store TRUE_ALARM/FALSE_ALARM on alerts.
+          - Show feedback stats in the dashboard (later).
+          - Optional: adjust per-device thresholds slowly; do not auto-tune
+            aggressively without tests.
+[ ] P2 L  Optional ML:
+          - Only after rules + tests are solid.
+          - Train a small classifier (logistic regression / random forest)
+            on engineered features; keep rules as fallback.
+          - Do not add a heavyweight ML dependency by default. If added,
+            document model versioning and inference cost.
+
+4.4 API + WS implementation (P0, L)
+-----------------------------------
+[ ] Implement Section 3.1 REST endpoints in server.py.
+[ ] Implement Section 3.2 dashboard messages and device-scoped telemetry ACKs.
+[ ] Add Pydantic models for device settings, ack/resolve, rename, simulate.
+[ ] Validate all inputs; return 404 for unknown device_id.
+[ ] Add `GET /api/devices` summary computed from the registry.
+[ ] Add optional `device_id` query param to legacy endpoints.
+[ ] Broadcast DEVICE_ALERT once per emergency transition, not per packet.
+[ ] Broadcast DEVICE_CLEARED on resolve/cancel/offline.
+[ ] Keep the HR dataset heartbeat, but include device context or make the
+    HR_DATASET_TICK a global demo tick that does not overwrite device state.
+
+4.5 WebRTC signaling per device (P0, M)
+---------------------------------------
+[ ] Replace single `latest_webrtc_offer` with per-device cached offers.
+[ ] Bind Android signaling sockets to device_id.
+[ ] Dashboard selects a device; server routes SDP/ICE/commands only to that
+    device.
+[ ] Support multiple dashboards watching the same device (fan-out).
+[ ] Keep the old behavior for a single device during transition.
+[ ] Add clear logging: which device, which peer, which message type.
+
+4.6 Database work (P0, M)
+-------------------------
+[ ] Add `devices`, `device_settings`, `alerts` tables.
+[ ] Add `decisions.device_id` and an index.
+[ ] Safe migration via `_ensure_column`; do not destroy existing data.
+[ ] Add indexes on (device_id, id), (device_id, timestamp), (state, created_at).
+[ ] Add retention/pruning (configurable; suggest 7-30 days).
+[ ] Enable WAL mode.
+[ ] Store feature breakdown (`features_json`) and reasoning for audit.
+[ ] Add helper functions: get_device, upsert_device, list_devices,
+    ack_device, resolve_device, get_device_alerts.
+[ ] Avoid blocking the event loop: use `asyncio.to_thread` or a single writer
+    queue for telemetry inserts if device count grows.
+
+4.7 Performance / reliability (P1, M)
+-------------------------------------
+[ ] Target: 10-50 devices at 1-4 Hz telemetry.
+[ ] Measure: DB write latency, WS fan-out latency, CPU/RAM.
+[ ] Batch or sample telemetry writes if needed (configurable).
+[ ] Do not broadcast full history; only latest + small deltas.
+[ ] Handle reconnect storms with backoff-friendly server behavior.
+[ ] Add structured logging with device_id and message type.
+[ ] Add uptime/health details.
+
+4.8 Security (P1, M)
+--------------------
+[ ] Add optional shared LAN token (`AIOT_TOKEN`) for HTTP + WS; document that
+    it is optional and LAN-only.
+[ ] Validate WS Origin if serving browser clients from the same host.
+[ ] Limit message size and rate; reject malformed JSON gracefully.
+[ ] Sanitize/escape all text that reaches the browser (coordinate with Person B).
+[ ] Do not log full GPS coordinates at INFO level by default.
+[ ] Document that the current system is LAN-only and cleartext; TLS is future.
+
+4.9 Tests (P0, M)
+-----------------
+[ ] Add pytest tests for the reasoning engine:
+      - normal baseline -> MONITORING
+      - HR-only -> WATCH
+      - motion-only -> withheld
+      - fall + high HR outside safe zone -> EMERGENCY
+      - fall + high HR inside safe zone -> WITHHELD_SAFE_ZONE
+      - exercise (HIGH_EXERTION_JOG) -> NOT EMERGENCY
+      - phone drop -> documented behavior
+      - manual SOS -> EMERGENCY
+      - missing/stale GPS -> no false outside-zone emergency
+      - two devices interleaved -> no state bleed
+[ ] Add API tests (FastAPI TestClient):
+      - device list
+      - ack/resolve
+      - command routing to the right device
+      - unknown device -> 404
+[ ] Add a small deterministic test for the dataset engine (default scenario,
+    first high sample, loop length).
+[ ] Keep tests fast; no real WebSocket or network required where possible.
+
+4.10 Docs (P1, S)
+-----------------
+[ ] Update PROJECT_CONTEXT_MAP.txt with the new architecture and line ranges.
+[ ] Update README with multi-device setup, API examples, and demo steps.
+[ ] Add a short "demo script" (5 devices, trigger one emergency, ack).
+
+TRACK A DONE WHEN:
+  - Two devices can stream independently and keep separate state.
+  - Dashboard receives per-device updates and one DEVICE_ALERT.
+  - Reasoning v2 withholds exercise/safe-zone cases and confirms real falls.
+  - Tests pass; DB migration is safe; ack resolves the alarm.
+
+================================================================================
+5. TRACK B — PERSON B: WEB DASHBOARD + ANDROID
+================================================================================
+Owned files:
+  opensuse-server/templates/index.html
+  opensuse-server/static/js/app.js
+  opensuse-server/static/css/style.css
+  android-app/** (all Kotlin, XML, Gradle)
+Do not edit: server.py, decision_agent.py, database.py (Person A owns those).
+Request server changes through the contract or pair with Person A.
+
+5.1 Web: first-screen device list (P0, L)  ← the main requested feature
+-----------------------------------------------------------------------
+Current dashboard is a single-device grid with a global fusion strip. Rework
+the information architecture:
+
+  DEFAULT VIEW = DEVICE LIST (not charts).
+  Layout:
+    - Desktop: left sidebar (device list) + right detail pane.
+    - Mobile: full-screen device list; tap -> full-screen detail; back -> list.
+    - Header: app title, server IP, connected dashboards, device count,
+      emergency count, alarm mute button.
+    - Empty state: "No devices connected. Start the Android monitor or use
+      the simulator."
+
+  Device row/card contents:
+    - status dot + status text (ONLINE / WATCH / EMERGENCY / OFFLINE /
+      ACKNOWLEDGED)
+    - display name (editable), model, device_id (short)
+    - last seen / age
+    - HR BPM + threshold badge
+    - G-force + threshold badge
+    - safe-zone badge + distance
+    - battery %, charging, network type (when available)
+    - current decision/state + confidence
+    - "Open" / "Respond" button, pin, rename, mute-this-device menu.
+
+  Sorting:
+    - EMERGENCY first (newest alert first), then ACKNOWLEDGED-EMERGENCY,
+      then WATCH, then ONLINE, then OFFLINE.
+    - Pinned devices may stay above non-emergency devices, but an emergency
+      must always outrank a pin.
+    - Stable tie-breaks: alert time desc, then display name.
+    - No full re-render on every packet; update the row in place and reorder
+      only when status/alert rank changes.
+
+  Emergency animation:
+    - The device row "springs" to the top with a short transform/opacity
+      animation (respect prefers-reduced-motion).
+    - The row flashes/pulses: border + background glow, warning icon,
+      "EMERGENCY" label. Do not rely on color alone; include text/icon.
+    - A count badge appears in the header ("2 EMERGENCIES").
+    - Browser tab title changes/flashes while any unacknowledged emergency
+      exists (optional; stop when acked/muted).
+    - Add an `aria-live="assertive"` announcement for screen readers.
+
+  Actions:
+    - "Acknowledge" -> POST /api/devices/{id}/ack; stops the beep/flash for
+      that device on every dashboard; row stays red as ACKNOWLEDGED.
+    - "Resolve" -> clears the alert after the admin is done.
+    - "Open" -> detail view for that device.
+    - "Mute alarm" is a per-browser setting, persisted in localStorage.
+
+5.2 Web: BEEP-BEEP alarm (P0, M)
+--------------------------------
+[ ] Implement a two-tone WebAudio siren, e.g. 880 Hz / 660 Hz, 160 ms on,
+    120 ms off, repeat until acknowledged. Keep it distinct from the existing
+    long siren; the requirement is BEEP BEEP.
+[ ] Require a user gesture to start audio (browser autoplay policy). Show an
+    "Enable alarm sound" button on first load; persist the choice.
+[ ] Start the alarm once per new emergency transition, not on every packet.
+[ ] If multiple devices are in emergency, play one alarm pattern; the header
+    shows the count. Acknowledging one must not stop the alarm if another
+    unacknowledged emergency remains.
+[ ] Stop the alarm on ack/resolve/disconnect/mute. Clean up AudioContext.
+[ ] Add a "Test alarm" button in settings/demo.
+[ ] Respect `prefers-reduced-motion` for visuals and provide a visual-only
+    mode for users who cannot use audio.
+[ ] Keep the existing host-side audible alarm in decision_agent.py; the web
+    alarm is an additional admin-side alert.
+
+5.3 Web: device detail console (P0, L)
+--------------------------------------
+[ ] Header: device identity, status, last seen, current decision, confidence,
+    ack/resolve buttons, back-to-list.
+[ ] Tabs or sections: Overview, Motion chart, HR chart, Map, WebRTC,
+    Decision log, Controls/Settings.
+[ ] Per-device state: replace global `currentDeviceLat/Lon`, chart arrays,
+    `peerConnection`, `isEmergencyActive`, thresholds with:
+      devices: Map<device_id, DeviceViewState>
+      selectedDeviceId
+      per-device ring buffers (e.g., last 50-300 samples)
+[ ] Load history when a device is selected: GET /api/devices/{id}/history.
+[ ] Live updates only mutate the selected device's charts and the list rows.
+[ ] Keep the device list alive while the detail pane is open.
+
+5.4 Web: charts, map, WebRTC, controls (P0/P1)
+----------------------------------------------
+Charts:
+  [ ] Chart.js per selected device; 50-sample rolling window by default.
+  [ ] Motion: total G, X/Y/Z, threshold line.
+  [ ] HR: BPM, threshold line, HRV/RR readouts.
+  [ ] Pause/resume, tooltip, time axis, export CSV (P1).
+  [ ] Throttle updates to ~5-10 FPS; do not call chart.update per packet if
+      multiple packets arrive in the same frame.
+
+Map:
+  [ ] Show all devices as markers; selected device highlighted.
+  [ ] Per-device safe-zone circle (or selected device's circle).
+  [ ] Click marker -> select device.
+  [ ] "Set safe zone here" updates the selected device's settings via
+      POST /api/devices/{id}/settings.
+  [ ] Offline radar fallback still works.
+  [ ] Handle missing/zero coordinates gracefully.
+
+WebRTC:
+  [ ] Selected device's stream only.
+  [ ] Signaling: connect/select device; route SDP/ICE per device.
+  [ ] Handle multiple devices without mixing tracks/streams.
+  [ ] Stream states: standby, connecting, live, reconnecting, ended, error.
+  [ ] Controls: switch camera, torch, mute/unmute admin mic, fullscreen,
+      picture-in-picture (P1), end call.
+  [ ] Reconnect / ICE restart (P1).
+  [ ] Do not autoplay audio without user gesture.
+
+Decision log:
+  [ ] Filter by selected device; optional "all devices" view.
+  [ ] Columns: time, device, state, confidence/risk, motion, HR, zone,
+      action, reasoning.
+  [ ] Search, severity filter, pagination, export CSV (P1).
+  [ ] Escape all text; use textContent or a safe renderer. Current
+      innerHTML of `d.reasoning`/device names is an XSS risk.
+  [ ] Cap DOM rows; avoid re-rendering the whole table per packet.
+
+Simulation:
+  [ ] Add N virtual devices with realistic names/locations.
+  [ ] Per-device simulation buttons: normal, motion-only, safe-zone fall,
+      true emergency, exercise.
+  [ ] "Reset demo" clears alerts/state.
+  [ ] Keep the existing single-device simulation for backward compatibility.
+
+5.5 Web: UX, accessibility, performance, security (P1)
+------------------------------------------------------
+[ ] Responsive layout at 1280/1024/768/480 px.
+[ ] Keyboard navigation: list, rows, buttons, detail tabs.
+[ ] Focus visible; ARIA labels for icon-only buttons; role/status live regions.
+[ ] Color-blind-safe statuses: icon + text + color.
+[ ] Reduced motion: disable flash/pulse; keep a static red emergency style.
+[ ] Loading skeletons, empty states, error states, reconnect banners.
+[ ] Persist UI preferences: selected device, mute, chart pause, theme.
+[ ] Escape all user-controlled strings (device names, notes, reasoning).
+[ ] Add a Content-Security-Policy header if practical; avoid inline scripts
+    where possible.
+[ ] Avoid layout thrash: update DOM in requestAnimationFrame; batch WS
+    messages per device.
+[ ] Measure with Chrome DevTools: 10 devices at 4 Hz should stay smooth.
+[ ] Add a "demo mode" flag/button that seeds 5 devices for show-and-tell.
+
+5.6 Android: identity + telemetry enrichment (P0, M)
+----------------------------------------------------
+[ ] Fix device identity:
+      - PreferencesManager.getDeviceId() currently returns
+        `Manufacturer_Model`, so two identical phones collide.
+      - Generate and persist a UUID (or ANDROID_ID + salt); expose a
+        human-readable display name.
+      - Send `device_id`, `device_name`, `model`, `app_version`, `os_version`.
+[ ] Add telemetry fields:
+      - battery_pct, charging, network_type, signal_strength (if available)
+      - sensor accuracy for accelerometer/GPS
+      - gyroscope / rotation vector (if available)
+      - step count, altitude, bearing, speed, satellites, provider (optional)
+      - sequence number, client timestamp, server ack latency
+[ ] Keep payloads backward compatible; server ignores unknown fields.
+[ ] Add a heartbeat packet (e.g., every 5-10 s) so the server can distinguish
+    "idle but online" from "offline".
+[ ] Include `device_name` in the telemetry model and server handshake.
+
+5.7 Android: UI/UX + onboarding (P0, L)
+---------------------------------------
+[ ] First-run onboarding:
+      - explain permissions and why each is needed
+      - server discovery: QR code scan, mDNS/NSD, manual IP
+      - "Test connection" with clear success/failure details
+      - safe-zone setup via current GPS or map picker
+      - battery optimization exemption prompt
+[ ] Main screen:
+      - connection status + server name/IP + last sync time
+      - live HR/G tiles with threshold context
+      - agent state/reasoning banner
+      - clear Start/Stop monitor button
+      - SOS button with confirmation
+      - test-mode section visually separated and clearly labeled
+[ ] Improve validation/error messages; show why a field is invalid.
+[ ] Dark theme consistency, spacing, typography, accessibility (TalkBack,
+    content descriptions, large touch targets).
+[ ] Localization-ready strings (at least keep strings.xml complete).
+[ ] Notification actions: Cancel alert, Open app, maybe SOS.
+[ ] Quick Settings tile / home-screen widget (P2).
+
+5.8 Android: reliability + emergency UX + WebRTC (P0, L)
+--------------------------------------------------------
+[ ] Service reliability:
+      - START_STICKY and restart handling; boot receiver (BOOT_COMPLETED)
+      - network callback for reconnect; exponential backoff + jitter
+      - offline buffer (Room/SQLite) with batch upload and deduplication
+      - heartbeat + ack tracking; resend critical FALL_TRIGGER/SOS
+      - battery optimization prompt; Doze/wake-lock review
+      - foreground notification actions (Cancel / Open / SOS)
+[ ] Emergency UX:
+      - Full-screen intent may be denied on Android 14+; add a high-priority
+        notification fallback with sound/vibration.
+      - Local beep/vibration on the phone in addition to server/dashboard.
+      - Countdown/cancel window before opening the camera? Decide with product.
+      - Handle camera/mic permission denied gracefully; still send SOS/alert.
+      - Ensure EmergencyActivity releases resources and stops the alarm on
+        cancel.
+[ ] WebRTC:
+      - Configurable STUN/TURN; document the LAN-only/no-TURN default.
+      - ICE restart/reconnect; handle network changes.
+      - Mute/unmute, camera switch, torch, audio route, stats.
+      - Camera-in-use / hardware encoder failures: fallback to audio-only or
+        a clear error state.
+      - Do not stream until the user/admin explicitly needs it, per the
+        existing legal foreground model.
+[ ] Permissions/OS:
+      - Re-check Android 14/15/16 FGS and full-screen intent rules.
+      - Remove unused FGS camera/mic declarations if they are not used by a
+        service, or document why they exist.
+[ ] Build:
+      - Fix Gradle wrapper 9.6.0 vs AGP 8.5.1 mismatch (pin a supported
+        Gradle version).
+      - Consider compileSdk/targetSdk 36 (Android 16) and test FGS behavior.
+      - Release signing/proguard review; keep WebRTC/Gson rules.
+[ ] Tests:
+      - Unit tests for FallDetectionEngine, SafeZoneHelper, PreferencesManager.
+      - Instrumentation smoke test for the service and EmergencyActivity.
+      - Fake sensor/telemetry test mode that does not require a real fall.
+
+5.9 Docs (P1, S)
+----------------
+[ ] Update README with:
+      - multi-device setup
+      - how to run 3-5 simulated devices
+      - how to trigger and acknowledge an emergency
+      - Android onboarding/discovery
+[ ] Add screenshots/GIFs for the device list + alarm (P2).
+[ ] Update PROJECT_CONTEXT_MAP.txt with new files/line ranges.
+
+TRACK B DONE WHEN:
+  - Dashboard opens on the device list.
+  - Emergency device jumps to top, flashes, and BEEP-BEEPs.
+  - Ack stops the alarm on all dashboards for that device.
+  - Detail view is fully per-device (charts/map/WebRTC/log).
+  - Android device IDs are unique; telemetry includes battery/network/gyro;
+    reconnect and emergency fallback work without a real emergency.
+
+================================================================================
+6. CROSS-CUTTING / BOTH
+================================================================================
+[ ] P0 M  Integration day: Person A runs 3 simulated devices; Person B drives
+         the dashboard. Fix contract mismatches immediately.
+[ ] P0 M  End-to-end test: 5 devices, one emergency, ack, resolve, offline,
+         reconnect. Verify other devices are unaffected.
+[ ] P0 S  Demo script: exact steps for a 2-minute demo.
+[ ] P1 M  CI: GitHub Actions for pytest, Android build, and a JS syntax check.
+[ ] P1 S  Security review: XSS, WS origin, token, input validation, logs.
+[ ] P1 S  Performance review: 10 devices at 4 Hz; measure dashboard FPS and
+         server latency.
+[ ] P1 S  Docs: README, PROJECT_CONTEXT_MAP.txt, API examples, runbook.
+[ ] P2 M  Optional: browser notifications, PWA/offline dashboard shell,
+         dark/light theme, user accounts/roles.
+[ ] P2 S  Optional: export incident report (PDF/CSV) for an emergency.
+
+================================================================================
+7. SPRINT PLAN (suggested)
+================================================================================
+Sprint 0 — Contract (both, 1-2 days)
+  - Section 3 agreed.
+  - Device identity + DB schema decided.
+  - Mock devices available.
+  - Branch names created.
+
+Sprint 1 — Multi-device foundation (demo milestone)
+  Person A:
+    - Device registry + per-device telemetry/decision.
+    - REST /api/devices + ack/resolve.
+    - Per-device signaling offer.
+    - DB migration: devices, alerts, decisions.device_id.
+  Person B:
+    - Web device list with mock data.
+    - Emergency sort + flash + BEEP-BEEP + ack UI.
+    - Detail view shell with per-device state.
+    - Android stable device_id + device_name + heartbeat.
+  Demo: 3 mock devices, one emergency, ack.
+
+Sprint 2 — Reasoning + detail console
+  Person A:
+    - Reasoning v2 feature extraction + state machine + exercise guard.
+    - Per-device ReasoningState; tests.
+    - Reasoning breakdown in the decision payload.
+  Person B:
+    - Web detail: charts, map, per-device history, decision log filter.
+    - WebRTC per-device signaling/selection.
+    - Android telemetry enrichment (battery/network/gyro).
+  Demo: real reasoning on 2 devices, one true fall, one exercise withheld.
+
+Sprint 3 — Android UX + reliability
+  Person A:
+    - Performance (DB queue/WAL/retention), security, API tests.
+    - Optional feedback loop / analytics.
+  Person B:
+    - Android onboarding, server discovery, UI polish, notification actions.
+    - Reconnect/offline buffer/emergency fallback.
+    - Web accessibility/responsive/performance.
+  Demo: phone + 2 simulated devices, kill network and recover.
+
+Sprint 4 — Hardening + demo
+  - E2E test, demo data, docs, screenshots, code review.
+  - Fix bugs found in the full demo.
+  - Update PROJECT_CONTEXT_MAP.txt and mark todo items done.
+
+================================================================================
+8. ACCEPTANCE CRITERIA — DEVICE LIST + ALARM (the main request)
+================================================================================
+Scenario A — Normal load:
+  [ ] Dashboard opens on the device list.
+  [ ] All connected devices appear with status, HR, G, zone, last seen.
+  [ ] Non-emergency devices do not flash or beep.
+  [ ] Clicking a device opens its detail view.
+
+Scenario B — Single emergency:
+  [ ] Device sends a confirmed TRUE_EMERGENCY.
+  [ ] Its row moves to the top within one update cycle.
+  [ ] Row flashes/pulses and shows "EMERGENCY".
+  [ ] BEEP-BEEP alarm starts (after the user has enabled audio).
+  [ ] Header shows "1 EMERGENCY".
+  [ ] Other devices remain in normal order and keep updating.
+  [ ] "Respond" opens the emergency device's detail view.
+  [ ] "Acknowledge" stops flash/beep on all dashboards; status becomes
+      ACKNOWLEDGED and stays visually red.
+  [ ] "Resolve" clears the alert state.
+
+Scenario C — Two emergencies:
+  [ ] Both emergency devices are at the top, newest first.
+  [ ] The alarm continues until both are acknowledged.
+  [ ] Acknowledging one stops only its flash; the other keeps beeping.
+  [ ] Header shows "2 EMERGENCIES".
+
+Scenario D — Device goes offline:
+  [ ] After the stale timeout, status becomes OFFLINE.
+  [ ] If it was in emergency, the alarm behavior is defined (suggest: keep
+      alert until acked/resolved, but show OFFLINE).
+  [ ] No repeated beep storms on reconnect.
+
+Scenario E — Accessibility/performance:
+  [ ] Keyboard-only navigation works.
+  [ ] Screen reader announces new emergencies.
+  [ ] `prefers-reduced-motion` disables flashing but keeps a static alert.
+  [ ] 10 devices at 4 Hz do not freeze the UI or drop alarm events.
+  [ ] No console errors; no full-page re-render per packet.
+
+================================================================================
+9. FULL BACKLOG — ADDITIONAL IDEAS BY AREA
+================================================================================
+9.1 Reasoning / AI
+  - Activity classification: still / walking / running / transport / fall.
+  - Sensor fusion: accelerometer + gyroscope + rotation vector + barometer.
+  - Free-fall + impact + stillness signature; orientation change.
+  - HR baseline adaptation per user/device; HR recovery slope.
+  - HRV trend and stress index.
+  - Context: time of day, known places, safe zones, charging state.
+  - Confidence calibration + explanation factors.
+  - Admin feedback (true/false alarm) and analytics.
+  - Optional lightweight ML (only after rules + tests).
+  - Simulation/regression suite for every state transition.
+9.2 Server / multi-device
+  - Device registry with last-known state and offline detection.
+  - Per-device settings, alerts, acknowledgements, notes, pinning.
+  - Per-device WebRTC offers and signaling routing.
+  - Device groups/zones (home, campus, ward) and grouping in the UI.
+  - Multi-dashboard support; ack sync.
+  - Device discovery: mDNS/NSD, QR code, manual IP.
+  - Load testing with 10-50 virtual devices.
+  - Data retention/pruning and export.
+9.3 Web UI
+  - Device list first screen, emergency sort/flash/beep (P0).
+  - Detail console: charts, map, WebRTC, log, settings (P0).
+  - Per-device thresholds/safe-zone editing.
+  - Incident timeline: telemetry + decisions + operator actions.
+  - Browser notifications, tab title flash, PWA (P2).
+  - Multi-select/bulk actions; filters; search; pin/favorite.
+  - Export incident report (CSV/PDF) (P2).
+  - Accessibility, responsive layout, reduced motion.
+  - Performance: incremental updates, virtualized lists, chart throttling.
+  - Security: XSS escaping, CSP, token, origin checks.
+9.4 Android
+  - Stable UUID identity + editable display name.
+  - Onboarding, discovery, QR code, mDNS.
+  - Telemetry enrichment (battery/network/gyro/accuracy/steps).
+  - Reliability: boot receiver, network callback, offline buffer, heartbeat.
+  - Emergency fallback when full-screen intent is denied.
+  - Local beep/vibration + notification actions.
+  - WebRTC TURN/ICE restart/reconnect/audio-only fallback.
+  - SOS confirmation + test-mode warnings.
+  - Battery optimization prompt.
+  - Unit/instrumentation tests.
+  - Build/toolchain cleanup (Gradle/AGP, targetSdk).
+9.5 Database / performance / security
+  - Device/alerts tables, indexes, retention, WAL.
+  - Async writer queue for telemetry.
+  - Input validation, WS limits, optional LAN token.
+  - Escape all user-controlled text in the dashboard.
+  - Privacy: avoid logging full GPS at INFO; document retention.
+9.6 Testing / docs / demo
+  - pytest for reasoning/API; Android unit tests.
+  - E2E demo script and fixtures.
+  - README/PROJECT_CONTEXT_MAP updates.
+  - CI workflow.
+  - Screenshots/GIFs for the device list and alarm.
+
+================================================================================
+10. OPEN QUESTIONS / DECISIONS NEEDED
+================================================================================
+[ ] How many devices must the demo support? (suggest target 10, test 50)
+[ ] Is authentication required, or is LAN-only acceptable for now?
+[ ] Per-device thresholds/safe zones, or global defaults? (recommend per-device)
+[ ] Should the Android app discover the server automatically (mDNS/QR)?
+[ ] Do we need a TURN server for WebRTC, or is LAN host-candidate enough?
+[ ] What is the stale/offline timeout? (suggest 10-15 s)
+[ ] What is the alert acknowledgement UX: ack stops beep but keeps red?
+[ ] Should an acknowledged emergency auto-resolve after N minutes?
+[ ] Data retention: 7, 30, or 90 days?
+[ ] ML now or rules-first? (recommend rules-first with tests, ML later)
+[ ] Android targetSdk 36 now or stay on 35 until the demo is stable?
+[ ] Do we need multi-admin roles or a single shared admin?
+[ ] Should the dashboard show all device locations on one map by default?
+
+================================================================================
+11. FILE OWNERSHIP / CONFLICT RULES
+================================================================================
+Person A (Server + AI)
+  opensuse-server/server.py
+  opensuse-server/decision_agent.py
+  opensuse-server/database.py
+  opensuse-server/requirements.txt
+  opensuse-server/run_server.sh
+  opensuse-server/tests/ or test_*.py
+  Any new Python test/fixture files (keep them minimal)
+
+Person B (Web + Android)
+  opensuse-server/templates/index.html
+  opensuse-server/static/js/app.js
+  opensuse-server/static/css/style.css
+  android-app/** (Kotlin, XML, Gradle, manifest)
+
+Shared, edit with care:
+  PROJECT_CONTEXT_MAP.txt   (update after structural changes; either person)
+  README.md                 (either person; coordinate on large rewrites)
+  todo.txt                  (either person; mark tasks done)
+  datasets/hr_imu_dataset.csv (Person A owns scenario/data behavior; Person B
+                               may request new profiles for demos)
+
+Conflict rules:
+  - If Person B needs a new telemetry field, add it to Section 3 first, then
+    Person A implements server/DB handling, then Person B sends it from Android.
+  - If Person A changes a REST/WS field, update Section 3 and notify Person B
+    before merging.
+  - Do not run formatters that rewrite the other person's files.
+  - Keep PRs small and scoped to one track.
+  - Rebase/merge often; do not sit on a large branch for days.
+
+================================================================================
+12. PR / DEFINITION OF DONE CHECKLIST
+================================================================================
+[ ] Change is scoped to the owned files/track.
+[ ] Section 3 contract updated if any API/WS/DB shape changed.
+[ ] Tests added/updated and passing.
+[ ] Two-device isolation verified (no global state leakage).
+[ ] Emergency ack/resolve behavior verified.
+[ ] Device list sort/flash/beep verified with 3-5 devices.
+[ ] No XSS: device names/reasoning/notes are escaped.
+[ ] Accessibility checked (keyboard, ARIA, reduced motion, color+icon).
+[ ] Performance checked with 10 devices at 4 Hz.
+[ ] README and PROJECT_CONTEXT_MAP.txt updated if structure changed.
+[ ] todo.txt marked done for completed items.
+[ ] Demo steps work end-to-end.
+
+================================================================================
+END OF TODO
+If a task becomes obsolete, remove it or mark it with a reason. If a new
+architectural decision is made, add it to Section 3 and PROJECT_CONTEXT_MAP.txt.
+================================================================================

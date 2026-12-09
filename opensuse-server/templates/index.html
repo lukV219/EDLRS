@@ -238,7 +238,7 @@
             <div class="geofence-controls">
                 <div class="geofence-info">
                     <span>Device GPS: <strong id="currentGpsCoords">Awaiting Device GPS Fix…</strong></span>
-                    <span>Safe Zone: <strong id="safeZoneDisplay">{{ safe_lat }}, {{ safe_lon }}</strong> (r=<span id="radiusDisplay">{{ safe_radius|int }}</span>m) &bull; <span id="distanceDisplay">Distance: -- m</span></span>
+                    <span>Safe Zone: <strong id="safeZoneDisplay">{% if safe_zone_configured %}{{ safe_lat }}, {{ safe_lon }}{% else %}Not set{% endif %}</strong> (r=<span id="radiusDisplay">{{ safe_radius|int }}</span>m) &bull; <span id="distanceDisplay">Distance: -- m</span></span>
                 </div>
                 <button class="btn-sm btn-outline" id="btnUpdateSafeZone"><i class="fa-solid fa-crosshairs"></i> Set Safe Zone Here</button>
             </div>

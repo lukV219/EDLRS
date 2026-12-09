@@ -117,6 +117,14 @@ def log_decision(
     return inserted_id
 
 
+def _optional_float(value) -> Optional[float]:
+    """Returns None instead of crashing when GPS fields are missing."""
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 def log_telemetry(data: Dict[str, Any]):
     timestamp = data.get("timestamp")
     if isinstance(timestamp, (int, float)):
@@ -141,9 +149,9 @@ def log_telemetry(data: Dict[str, Any]):
         float(data.get("accel_x", 0.0)),
         float(data.get("accel_y", 0.0)),
         float(data.get("accel_z", 0.0)),
-        float(data.get("latitude", 0.0)),
-        float(data.get("longitude", 0.0)),
-        float(data.get("speed", 0.0)),
+        _optional_float(data.get("latitude")),
+        _optional_float(data.get("longitude")),
+        _optional_float(data.get("speed")),
     ))
     conn.commit()
     conn.close()

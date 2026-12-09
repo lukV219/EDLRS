@@ -21,8 +21,9 @@ class EmergencyDecisionAgent:
         impact_threshold: float = 25.0,
         hr_threshold_bpm: float = 115.0,
         sync_window_sec: float = 8.0,
-        safe_lat: float = 37.7749,
-        safe_lon: float = -122.4194,
+        # No dummy geofence: the safe zone stays unset until the dashboard sends one.
+        safe_lat: Optional[float] = None,
+        safe_lon: Optional[float] = None,
         safe_radius_meters: float = 100.0,
         enable_safe_zone: bool = True
     ):
@@ -58,10 +59,20 @@ class EmergencyDecisionAgent:
         return R * c
 
     def is_inside_safe_zone(self, lat: float, lon: float) -> Tuple[bool, float]:
-        if not self.enable_safe_zone or (lat == 0.0 and lon == 0.0):
+        if (
+            not self.enable_safe_zone
+            or self.safe_lat is None
+            or self.safe_lon is None
+            or (lat == 0.0 and lon == 0.0)
+        ):
             return False, float("inf")
         dist = self.calculate_distance(lat, lon, self.safe_lat, self.safe_lon)
         return dist <= self.safe_radius_meters, dist
+
+    @property
+    def safe_zone_configured(self) -> bool:
+        """True when a real (non-dummy) geofence has been configured."""
+        return self.safe_lat is not None and self.safe_lon is not None
 
     def reset_sync_window(self):
         self.last_motion_spike_ts = 0.0
@@ -104,13 +115,20 @@ class EmergencyDecisionAgent:
         now_epoch = time.time()
         timestamp = datetime.now().isoformat()
 
+        def _as_float(value, default: float = 0.0) -> float:
+            try:
+                return float(value)
+            except (TypeError, ValueError):
+                return default
+
         event_type = telemetry.get("type", "TELEMETRY")
-        g_force = float(telemetry.get("g_force", 9.8))
-        heart_rate_bpm = float(telemetry.get("heart_rate_bpm", 72.0))
-        hrv_rmssd = float(telemetry.get("hrv_rmssd_ms", 35.0))
+        g_force = _as_float(telemetry.get("g_force"), 9.8)
+        heart_rate_bpm = _as_float(telemetry.get("heart_rate_bpm"), 72.0)
+        hrv_rmssd = _as_float(telemetry.get("hrv_rmssd_ms"), 35.0)
         hr_source = str(telemetry.get("hr_source", "HR_IMU_DATASET"))
-        lat = float(telemetry.get("latitude", 0.0))
-        lon = float(telemetry.get("longitude", 0.0))
+        lat = _as_float(telemetry.get("latitude"), 0.0)
+        lon = _as_float(telemetry.get("longitude"), 0.0)
+        has_gps_fix = bool(telemetry.get("has_gps_fix", not (lat == 0.0 and lon == 0.0)))
         trigger_source = telemetry.get("trigger_source", "AUTO_SENSOR")
 
         # Allow per-packet client threshold override only if sensible, otherwise use server agent threshold
@@ -242,8 +260,9 @@ class EmergencyDecisionAgent:
             "hr_elevated": hr_recent,
             "synced_alert": state == "TRUE_EMERGENCY",
             "should_wake_android": should_wake_android,
-            "latitude": lat,
-            "longitude": lon,
+            "has_gps_fix": has_gps_fix,
+            "latitude": lat if has_gps_fix else None,
+            "longitude": lon if has_gps_fix else None,
             "in_safe_zone": effective_safe_zone,
             "distance_to_safe_m": round(dist_to_safe, 1) if dist_to_safe != float("inf") else -1,
             "reasoning": reasoning,
@@ -256,8 +275,8 @@ class EmergencyDecisionAgent:
                 g_force=g_force,
                 heart_rate_bpm=heart_rate_bpm,
                 hr_source=hr_source,
-                latitude=lat,
-                longitude=lon,
+                latitude=lat if has_gps_fix else None,
+                longitude=lon if has_gps_fix else None,
                 in_safe_zone=effective_safe_zone,
                 action_taken=action,
                 reasoning=reasoning,

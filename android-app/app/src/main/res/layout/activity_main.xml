@@ -492,7 +492,6 @@
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:inputType="numberDecimal|numberSigned"
-                                android:text="37.7749"
                                 android:textColor="@color/on_surface" />
                         </com.google.android.material.textfield.TextInputLayout>
 
@@ -509,7 +508,6 @@
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:inputType="numberDecimal|numberSigned"
-                                android:text="-122.4194"
                                 android:textColor="@color/on_surface" />
                         </com.google.android.material.textfield.TextInputLayout>
                     </LinearLayout>

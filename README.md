@@ -135,6 +135,7 @@ Open your browser to: **`http://localhost:8000`**
    - Tap **"Save IP"**.
    - Configure Safe Zone coordinates or tap **"Use GPS"** to set your current location as safe.
    - Tap **"Start Background Monitor"**.
+   - While monitoring is active the app streams a real GPS fix roughly once per second (plus 4 Hz accelerometer telemetry). The dashboard map centres on the first real fix and moves the device marker as it changes. No dummy San Francisco location is used: the map shows **"Acquiring GPS fix…"** until the phone reports actual coordinates, and the safe zone stays **"Not set"** until you configure it.
 
 ### Step 3: Simulation & Testing
 You can simulate client events right from the terminal on openSUSE:

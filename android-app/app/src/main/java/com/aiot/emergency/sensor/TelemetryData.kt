@@ -39,7 +39,10 @@ data class TelemetryData(
     @SerializedName("hr_source")
     val hrSource: String = "DATASET_SYNC", // "DATASET_SYNC" or "FAKE_TEST_HR"
 
-    // GPS Location
+    // GPS Location (sent at ~1 Hz independent of motion while monitoring is active)
+    @SerializedName("has_gps_fix")
+    val hasGpsFix: Boolean = false,
+
     @SerializedName("latitude")
     val latitude: Double = 0.0,
 
