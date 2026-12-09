@@ -139,6 +139,12 @@ Open your browser to: **`http://localhost:8000`**
    - Tap **"Start Background Monitor"**.
    - While monitoring is active the app streams a real GPS fix roughly once per second (plus 4 Hz accelerometer telemetry). The dashboard map centres on the first real fix and moves the device marker as it changes. No dummy San Francisco location is used: the map shows **"Acquiring GPS fix…"** until the phone reports actual coordinates, and the safe zone stays **"Not set"** until you configure it.
 
+### Emergency thresholds
+
+Configure the thresholds on the dashboard or use **Apply & Sync Thresholds to Server** on Android. The defaults are 35 m/s² for ordinary fall verification, 60 m/s² for an independent extreme-impact alert, and 115 BPM for 8 seconds for a sustained heart-rate alert. The heart-rate duration accepts 5–10 seconds. Acceleration thresholds use the raw sensor magnitude, including gravity. Android sends the maximum sampled between telemetry packets so the server can evaluate short impacts.
+
+Live heart-rate alerts require a permitted Android heart-rate sensor. Loss of contact, an unavailable or stale reading, or a reading below the threshold resets the timer. Readings become stale after 3 seconds. Dataset profiles and test-mode BPM are available for display and fall demonstrations. Safe Zones suppress automatic alerts, and manual SOS bypasses the Safe Zone.
+
 ### Step 3: Simulation & Testing
 You can simulate client events right from the terminal on openSUSE:
 ```bash
@@ -147,8 +153,8 @@ source opensuse-server/venv/bin/activate
 python3 opensuse-server/test_telemetry.py
 ```
 Or use the simulation buttons directly on the Admin Dashboard footer:
-- **Synced Fall (32 m/s²) + High HR**: sends a full fall signature (free-fall + stillness + orientation) and triggers the True Emergency alarm, host siren, and WebRTC call prompt.
+- **Confirmed Fall (38 m/s²)**: sends a full fall signature (free-fall + stillness + orientation) and triggers the True Emergency alarm, host siren, and WebRTC call prompt.
 - **Motion/Impact without Fall Signature**: sends an impact with no free-fall, long duration and unstable post-impact motion — withheld as `WITHHELD_NO_FALL_SIGNATURE`.
 - **Safe Zone Fall**: sends a valid fall inside the geofence — withheld as `WITHHELD_SAFE_ZONE` without disrupting the screen.
 - **Simulate Normal Walking**: verifies live Chart.js accelerometer graph streaming.
-- **Heart-rate demo profiles**: The dashboard's **Dataset Profile** selector defaults to `DEMO_REALISTIC_HR`, a 60-second realistic trace with a first high-HR episode at ~9 s and two more irregular episodes at ~31 s and ~47 s (natural ramps and recoveries, different peaks/durations). Choose `TEST_SUSTAINED_HIGH` only when you need an immediately elevated (>128 BPM) signal to test the emergency pipeline.
+- **Heart-rate demo profiles**: The dashboard's **Dataset Profile** selector defaults to `DEMO_REALISTIC_HR`, a 60-second realistic trace with a first high-HR episode at ~9 s and two more irregular episodes at ~31 s and ~47 s (natural ramps and recoveries, different peaks/durations). Choose `TEST_SUSTAINED_HIGH` to show an immediately elevated (>128 BPM) demo trace.

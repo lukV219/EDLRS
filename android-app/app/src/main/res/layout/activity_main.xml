@@ -240,7 +240,7 @@
                         android:id="@+id/tvAgentReasoningSummary"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Alerts trigger only when Real-Time Motion AND Heart Rate synchronize over thresholds."
+                        android:text="Automatic alerts use a confirmed fall, extreme impact, or sustained heart rate from a live sensor."
                         android:textColor="@color/text_muted"
                         android:textSize="11sp"
                         android:layout_marginTop="3dp" />
@@ -376,7 +376,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="2. Sync Thresholds (Motion + Heart Rate)"
+                        android:text="2. Emergency Thresholds"
                         android:textColor="@color/warning_amber"
                         android:textSize="14sp"
                         android:textStyle="bold"
@@ -392,7 +392,7 @@
                             android:layout_height="wrap_content"
                             android:layout_weight="1"
                             android:layout_marginEnd="6dp"
-                            android:hint="Motion ≥ (m/s²)"
+                            android:hint="Ordinary impact (m/s²)"
                             style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox">
 
                             <com.google.android.material.textfield.TextInputEditText
@@ -400,7 +400,7 @@
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
                                 android:inputType="numberDecimal"
-                                android:text="25.0"
+                                android:text="35.0"
                                 android:textColor="@color/on_surface" />
                         </com.google.android.material.textfield.TextInputLayout>
 
@@ -416,8 +416,49 @@
                                 android:id="@+id/etHrThreshold"
                                 android:layout_width="match_parent"
                                 android:layout_height="wrap_content"
-                                android:inputType="number"
+                                android:inputType="numberDecimal"
                                 android:text="115"
+                                android:textColor="@color/on_surface" />
+                        </com.google.android.material.textfield.TextInputLayout>
+                    </LinearLayout>
+
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="8dp"
+                        android:orientation="horizontal">
+
+                        <com.google.android.material.textfield.TextInputLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:layout_marginEnd="6dp"
+                            android:hint="Extreme impact (m/s²)"
+                            style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox">
+
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/etExtremeThreshold"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:inputType="numberDecimal"
+                                android:text="60.0"
+                                android:textColor="@color/on_surface" />
+                        </com.google.android.material.textfield.TextInputLayout>
+
+                        <com.google.android.material.textfield.TextInputLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:layout_marginStart="6dp"
+                            android:hint="High HR duration (5–10 s)"
+                            style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox">
+
+                            <com.google.android.material.textfield.TextInputEditText
+                                android:id="@+id/etHrDuration"
+                                android:layout_width="match_parent"
+                                android:layout_height="wrap_content"
+                                android:inputType="numberDecimal"
+                                android:text="8"
                                 android:textColor="@color/on_surface" />
                         </com.google.android.material.textfield.TextInputLayout>
                     </LinearLayout>

@@ -6,6 +6,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.hardware.Sensor
+import android.hardware.SensorManager
 import android.os.Build
 import android.os.Bundle
 import android.widget.SeekBar
@@ -29,7 +31,7 @@ import java.util.concurrent.TimeUnit
  * MainActivity handles:
  * - Runtime permissions (Android 14-16 compliance)
  * - openSUSE Server IP configuration & live HTTP /api/health connection test
- * - Multimodal Sync thresholds (Motion G-Force + Heart Rate BPM)
+ * - Configurable acceleration and heart-rate thresholds
  * - Safe Zone GPS geofence setup
  * - Foreground service lifecycle
  * - Test Mode Lab with Fake Heart Rate simulator
@@ -60,10 +62,10 @@ class MainActivity : AppCompatActivity() {
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
-        val allGranted = results.values.all { it }
-        if (allGranted) {
+        val allGranted = requiredPermissions.none { results[it] == false }
+        if (results.values.all { it }) {
             Toast.makeText(this, "All permissions granted.", Toast.LENGTH_SHORT).show()
-        } else {
+        } else if (!allGranted) {
             Toast.makeText(
                 this,
                 "Warning: Location, Camera, Audio, and Notification permissions are required.",
@@ -89,8 +91,9 @@ class MainActivity : AppCompatActivity() {
 
             // Update Motion Tile
             binding.tvLiveGValue.text = "${"%.1f".format(gForce)}"
-            val isImpact = gForce >= prefs.gforceThreshold
-            binding.tvMotionBadge.text = if (isImpact) "IMPACT ≥ ${prefs.gforceThreshold}!" else "BASELINE"
+            val impactThreshold = intent.getFloatExtra("IMPACT_THRESHOLD", prefs.gforceThreshold)
+            val isImpact = gForce >= impactThreshold
+            binding.tvMotionBadge.text = if (isImpact) "IMPACT ≥ ${impactThreshold}!" else "BASELINE"
             binding.tvMotionBadge.setTextColor(
                 ContextCompat.getColor(
                     this@MainActivity,
@@ -102,13 +105,16 @@ class MainActivity : AppCompatActivity() {
             if (hrBpm > 0f) {
                 binding.tvLiveHrValue.text = "${"%.0f".format(hrBpm)}"
                 binding.tvHrSourceBadge.text = hrSource.replace("HR_IMU_DATASET:", "")
-                val isHighHr = hrBpm >= prefs.hrThresholdBpm
+                val isHighHr = hrBpm >= intent.getFloatExtra("HR_THRESHOLD", prefs.hrThresholdBpm)
                 binding.tvLiveHrValue.setTextColor(
                     ContextCompat.getColor(
                         this@MainActivity,
                         if (isHighHr) R.color.emergency_red else R.color.hr_rose
                     )
                 )
+            } else {
+                binding.tvLiveHrValue.text = "—"
+                binding.tvHrSourceBadge.text = "HR unavailable"
             }
 
             // Update Connection Pill
@@ -170,7 +176,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun checkAndRequestPermissions() {
-        val missingPermissions = requiredPermissions.filter {
+        val hasHeartRateSensor = getSystemService(SensorManager::class.java)
+            ?.getDefaultSensor(Sensor.TYPE_HEART_RATE) != null
+        val permissions = if (hasHeartRateSensor) requiredPermissions + Manifest.permission.BODY_SENSORS
+            else requiredPermissions
+        val missingPermissions = permissions.filter {
             ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED
         }
         if (missingPermissions.isNotEmpty()) {
@@ -186,7 +196,9 @@ class MainActivity : AppCompatActivity() {
         binding.etSafeLon.setText(if (prefs.hasConfiguredSafeZone) prefs.safeLongitude.toString() else "")
         binding.etSafeRadius.setText(prefs.safeRadiusMeters.toInt().toString())
         binding.etThreshold.setText(prefs.gforceThreshold.toString())
-        binding.etHrThreshold.setText(prefs.hrThresholdBpm.toInt().toString())
+        binding.etHrThreshold.setText(prefs.hrThresholdBpm.toString())
+        binding.etExtremeThreshold.setText(prefs.extremeThreshold.toString())
+        binding.etHrDuration.setText(prefs.hrDurationSec.toString())
 
         val fakeHr = prefs.fakeTestHrBpm.coerceIn(50, 180)
         binding.seekFakeHr.progress = fakeHr - 50
@@ -194,7 +206,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateFakeHrLabel(bpm: Int) {
-        val hrThresh = binding.etHrThreshold.text.toString().toIntOrNull() ?: prefs.hrThresholdBpm.toInt()
+        val hrThresh = binding.etHrThreshold.text.toString().toFloatOrNull() ?: prefs.hrThresholdBpm
         val isHigh = bpm >= hrThresh
         binding.tvFakeHrLabel.text = "Fake Test Heart Rate: $bpm BPM (${if (isHigh) "ELEVATED / CRITICAL" else "NORMAL"})"
         binding.tvFakeHrLabel.setTextColor(
@@ -218,8 +230,10 @@ class MainActivity : AppCompatActivity() {
 
         // Sync Thresholds
         binding.btnSyncThresholds.setOnClickListener {
-            saveAllSettings()
-            syncThresholdsToServer()
+            if (saveThresholds()) {
+                saveAllSettings()
+                syncThresholdsToServer()
+            }
         }
 
         // Safe Zone Toggle
@@ -320,7 +334,9 @@ class MainActivity : AppCompatActivity() {
         val url = prefs.getThresholdConfigUrl()
         val payload = gson.toJson(mapOf(
             "impact_threshold" to prefs.gforceThreshold,
-            "hr_threshold_bpm" to prefs.hrThresholdBpm
+            "extreme_impact_threshold" to prefs.extremeThreshold,
+            "hr_threshold_bpm" to prefs.hrThresholdBpm,
+            "hr_duration_sec" to prefs.hrDurationSec
         ))
         val req = Request.Builder()
             .url(url)
@@ -335,12 +351,11 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onResponse(call: Call, response: Response) {
+                val message = response.use {
+                    if (it.isSuccessful) "Thresholds synced" else "Host rejected threshold update (${it.code})"
+                }
                 runOnUiThread {
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Thresholds synced: Motion ≥ ${prefs.gforceThreshold} m/s², HR ≥ ${prefs.hrThresholdBpm.toInt()} BPM",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    Toast.makeText(this@MainActivity, message, Toast.LENGTH_SHORT).show()
                 }
             }
         })
@@ -425,11 +440,12 @@ class MainActivity : AppCompatActivity() {
         saveAllSettings()
         val fakeHr = (50 + binding.seekFakeHr.progress).toFloat()
 
+        val simulatedImpact = SensorMonitorService.SIMULATED_FALL_MPS2
         val serviceIntent = Intent(this, SensorMonitorService::class.java).apply {
             action = SensorMonitorService.ACTION_SIMULATE_WITH_HR
             putExtra(SensorMonitorService.EXTRA_FAKE_HR, fakeHr)
             putExtra(SensorMonitorService.EXTRA_FORCE_SAFE_ZONE, isInsideSafeZone)
-            putExtra(SensorMonitorService.EXTRA_GFORCE, 31.5)
+            putExtra(SensorMonitorService.EXTRA_GFORCE, simulatedImpact)
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -440,7 +456,7 @@ class MainActivity : AppCompatActivity() {
 
         isServiceRunning = true
         binding.btnToggleService.text = getString(R.string.stop_service)
-        binding.tvSystemStatus.text = "Sent Fall (31.5 m/s²) + Fake HR (${fakeHr.toInt()} BPM) to Reasoning Agent"
+        binding.tvSystemStatus.text = "Sent Fall ($simulatedImpact m/s²) + Fake HR (${fakeHr.toInt()} BPM) to Reasoning Agent"
 
         Toast.makeText(
             this,
@@ -475,8 +491,34 @@ class MainActivity : AppCompatActivity() {
         prefs.safeLatitude = if (latText.isEmpty()) Double.NaN else (latText.toDoubleOrNull() ?: prefs.safeLatitude)
         prefs.safeLongitude = if (lonText.isEmpty()) Double.NaN else (lonText.toDoubleOrNull() ?: prefs.safeLongitude)
         prefs.safeRadiusMeters = binding.etSafeRadius.text.toString().toFloatOrNull() ?: PreferencesManager.DEFAULT_SAFE_RADIUS
-        prefs.gforceThreshold = binding.etThreshold.text.toString().toFloatOrNull() ?: PreferencesManager.DEFAULT_GFORCE_THRESHOLD
-        prefs.hrThresholdBpm = binding.etHrThreshold.text.toString().toFloatOrNull() ?: PreferencesManager.DEFAULT_HR_THRESHOLD
+    }
+
+    private fun saveThresholds(): Boolean {
+        val impact = binding.etThreshold.text.toString().toFloatOrNull()
+        val extreme = binding.etExtremeThreshold.text.toString().toFloatOrNull()
+        val bpm = binding.etHrThreshold.text.toString().toFloatOrNull()
+        val duration = binding.etHrDuration.text.toString().toFloatOrNull()
+        if (impact == null || !impact.isFinite() || impact <= 0f) {
+            binding.etThreshold.error = "Enter a positive impact threshold"
+            return false
+        }
+        if (extreme == null || !extreme.isFinite() || extreme <= impact) {
+            binding.etExtremeThreshold.error = "Must exceed the ordinary impact threshold"
+            return false
+        }
+        if (bpm == null || !bpm.isFinite() || bpm <= 0f) {
+            binding.etHrThreshold.error = "Enter a positive BPM threshold"
+            return false
+        }
+        if (duration == null || duration !in 5f..10f) {
+            binding.etHrDuration.error = "Enter 5 to 10 seconds"
+            return false
+        }
+        prefs.gforceThreshold = impact
+        prefs.extremeThreshold = extreme
+        prefs.hrThresholdBpm = bpm
+        prefs.hrDurationSec = duration
+        return true
     }
 
     override fun onResume() {

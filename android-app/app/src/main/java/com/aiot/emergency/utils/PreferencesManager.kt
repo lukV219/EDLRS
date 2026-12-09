@@ -22,6 +22,8 @@ class PreferencesManager(context: Context) {
         private const val KEY_SAFE_LON = "key_safe_lon"
         private const val KEY_SAFE_RADIUS = "key_safe_radius"
         private const val KEY_GFORCE_THRESHOLD = "key_gforce_threshold"
+        private const val KEY_EXTREME_THRESHOLD = "key_extreme_threshold"
+        private const val KEY_HR_DURATION = "key_hr_duration"
         private const val KEY_HR_THRESHOLD = "key_hr_threshold"
         private const val KEY_FAKE_TEST_HR = "key_fake_test_hr"
 
@@ -31,13 +33,19 @@ class PreferencesManager(context: Context) {
         val DEFAULT_SAFE_LAT = Double.NaN
         val DEFAULT_SAFE_LON = Double.NaN
         const val DEFAULT_SAFE_RADIUS = 100f
-        const val DEFAULT_GFORCE_THRESHOLD = 25.0f
+        const val DEFAULT_GFORCE_THRESHOLD = 35.0f
+        const val DEFAULT_EXTREME_THRESHOLD = 60.0f
+        const val DEFAULT_HR_DURATION_SEC = 8.0f
         const val DEFAULT_HR_THRESHOLD = 115.0f
         const val DEFAULT_FAKE_TEST_HR = 145
     }
 
     init {
         clearLegacyDummySafeZone()
+        // Old versions saved the default with general settings, even when it was never edited.
+        if (!prefs.contains(KEY_EXTREME_THRESHOLD) && gforceThreshold == 25.0f) {
+            prefs.edit().remove(KEY_GFORCE_THRESHOLD).apply()
+        }
     }
 
     /**
@@ -93,6 +101,14 @@ class PreferencesManager(context: Context) {
     var gforceThreshold: Float
         get() = prefs.getFloat(KEY_GFORCE_THRESHOLD, DEFAULT_GFORCE_THRESHOLD)
         set(value) = prefs.edit().putFloat(KEY_GFORCE_THRESHOLD, value).apply()
+
+    var extremeThreshold: Float
+        get() = prefs.getFloat(KEY_EXTREME_THRESHOLD, DEFAULT_EXTREME_THRESHOLD)
+        set(value) = prefs.edit().putFloat(KEY_EXTREME_THRESHOLD, value).apply()
+
+    var hrDurationSec: Float
+        get() = prefs.getFloat(KEY_HR_DURATION, DEFAULT_HR_DURATION_SEC)
+        set(value) = prefs.edit().putFloat(KEY_HR_DURATION, value).apply()
 
     var hrThresholdBpm: Float
         get() = prefs.getFloat(KEY_HR_THRESHOLD, DEFAULT_HR_THRESHOLD)

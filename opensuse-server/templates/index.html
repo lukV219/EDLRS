@@ -72,13 +72,15 @@
         <div class="fusion-node fusion-result" id="nodeAgent">
             <span class="fusion-label"><i class="fa-solid fa-brain"></i> REASONING AGENT</span>
             <span class="fusion-val" id="fusionAgentVal">MONITORING</span>
-            <span class="fusion-sub" id="fusionAgentSub">Requires Motion &amp; HR Sync</span>
+            <span class="fusion-sub" id="fusionAgentSub">Monitoring emergency triggers</span>
         </div>
 
         <!-- Inline Live Threshold Controls -->
         <div class="threshold-mini-bar">
-            <label>Motion ≥ <input type="number" id="inputMotionThresh" value="{{ impact_threshold }}" step="0.5" min="12" max="60"> m/s²</label>
-            <label>HR ≥ <input type="number" id="inputHrThresh" value="{{ hr_threshold_bpm }}" step="1" min="80" max="200"> BPM</label>
+            <label>Ordinary impact ≥ <input type="number" id="inputMotionThresh" value="{{ impact_threshold }}" step="any" min="0.01" required> m/s²</label>
+            <label>Extreme impact ≥ <input type="number" id="inputExtremeThresh" value="{{ extreme_impact_threshold }}" step="any" min="0.01" required> m/s²</label>
+            <label>HR ≥ <input type="number" id="inputHrThresh" value="{{ hr_threshold_bpm }}" step="any" min="0.01" required> BPM</label>
+            <label>for <input type="number" id="inputHrDuration" value="{{ hr_duration_sec }}" step="any" min="5" max="10" required> s</label>
             <button class="btn-sm btn-accent" id="btnApplyThresholds">Apply</button>
         </div>
     </section>
@@ -191,7 +193,7 @@
                         <i class="fa-solid fa-video-slash" id="statusIcon"></i>
                     </div>
                     <h3 id="statusTitle">Live Camera Stream Standby</h3>
-                    <p id="statusDesc">Activates automatically when the Reasoning Agent detects synchronized High Motion + High Heart Rate.</p>
+                    <p id="statusDesc">Activates for a confirmed fall, an extreme impact, sustained live heart rate, or manual SOS.</p>
                     <div class="stream-action-row">
                         <button class="btn-sm btn-outline" id="btnRequestStream">
                             <i class="fa-solid fa-rotate"></i> Request Live Camera Feed
@@ -273,10 +275,10 @@
 
     <!-- Bottom Simulation Control Bar -->
     <footer class="simulation-bar">
-        <div class="sim-title"><i class="fa-solid fa-flask"></i> Test &amp; Multimodal Sync Suite:</div>
+        <div class="sim-title"><i class="fa-solid fa-flask"></i> Emergency Workflow Tests</div>
         <div class="sim-actions">
             <button class="btn btn-emergency" id="simSyncedEmergency">
-                <i class="fa-solid fa-heart-circle-exclamation"></i> Synced Fall (32 m/s²) + High HR (148 BPM)
+                <i class="fa-solid fa-heart-circle-exclamation"></i> Confirmed Fall (38 m/s²)
             </button>
             <button class="btn btn-warning" id="simMotionOnlyFalseAlarm">
                 <i class="fa-solid fa-person-falling"></i> Motion Only (30 m/s²) + Normal HR (74 BPM)

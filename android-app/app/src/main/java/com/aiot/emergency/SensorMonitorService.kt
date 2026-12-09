@@ -28,16 +28,18 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Background Foreground Service strictly compliant with Android 14–16 FGS standards.
- * - Runs foregroundServiceType="location"
+ * - Runs a location foreground service, with the health type when a permitted HR sensor is available
  * - Continuously samples accelerometer G-force & GPS coordinates
  * - Streams real-time motion to openSUSE Host Reasoning Agent
- * - Receives synced HR-IMU Dataset BPM & Reasoning Agent decisions back from host
+ * - Streams native heart-rate samples when available and receives agent decisions from the host
  * - Launches EmergencyActivity via Legal Full-Screen Intent when Agent confirms TRUE_EMERGENCY
  */
 class SensorMonitorService : Service(), SensorEventListener {
 
     companion object {
         private const val TAG = "SensorMonitorService"
+        private const val LIVE_HR_SOURCE = "ANDROID_HEART_RATE"
+        private const val MAX_HR_SAMPLE_AGE_MS = 3000L
         const val CHANNEL_ID_MONITOR = "aiot_monitor_channel"
         const val CHANNEL_ID_EMERGENCY = "aiot_emergency_alarm_channel"
         const val MONITOR_NOTIFICATION_ID = 1001
@@ -50,6 +52,7 @@ class SensorMonitorService : Service(), SensorEventListener {
 
         const val EXTRA_FAKE_HR = "EXTRA_FAKE_HR"
         const val EXTRA_FORCE_SAFE_ZONE = "EXTRA_FORCE_SAFE_ZONE"
+        const val SIMULATED_FALL_MPS2 = 38.0
         const val EXTRA_GFORCE = "EXTRA_GFORCE"
 
         const val BROADCAST_TELEMETRY = "com.aiot.emergency.TELEMETRY_UPDATE"
@@ -58,6 +61,10 @@ class SensorMonitorService : Service(), SensorEventListener {
     private lateinit var prefs: PreferencesManager
     private lateinit var sensorManager: SensorManager
     private var accelerometer: Sensor? = null
+    private var heartRateSensor: Sensor? = null
+    private var heartRateRegistered = false
+    private var lastHeartRateBpm = 0f
+    private var lastHeartRateSampleMs: Long? = null
     private lateinit var fusedLocationClient: FusedLocationProviderClient
     private lateinit var locationCallback: LocationCallback
     private var nativeLocationManager: LocationManager? = null
@@ -96,13 +103,18 @@ class SensorMonitorService : Service(), SensorEventListener {
     private val handler = Handler(Looper.getMainLooper())
     private var lastTelemetrySendTime = 0L
     private var lastGForceSample = 9.8
+    private var accelerationPeak: Double? = null
+    private var latestHrThreshold = PreferencesManager.DEFAULT_HR_THRESHOLD
+    private var lastLaunchedIncident: String? = null
 
     override fun onCreate() {
         super.onCreate()
         prefs = PreferencesManager(this)
+        latestHrThreshold = prefs.hrThresholdBpm
 
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as SensorManager
         accelerometer = sensorManager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        heartRateSensor = sensorManager.getDefaultSensor(Sensor.TYPE_HEART_RATE)
         fusedLocationClient = LocationServices.getFusedLocationProviderClient(this)
         nativeLocationManager = getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
@@ -223,10 +235,6 @@ class SensorMonitorService : Service(), SensorEventListener {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        // Refresh threshold in case user updated it
-        if (::fallEngine.isInitialized) {
-            fallEngine.setThreshold(prefs.gforceThreshold)
-        }
 
         when (intent?.action) {
             ACTION_STOP_SERVICE -> {
@@ -238,7 +246,7 @@ class SensorMonitorService : Service(), SensorEventListener {
                 if (!isMonitoringActive) startMonitoring()
                 val fakeHr = intent.getFloatExtra(EXTRA_FAKE_HR, 145f)
                 val forceSafe = intent.getBooleanExtra(EXTRA_FORCE_SAFE_ZONE, false)
-                val simG = intent.getDoubleExtra(EXTRA_GFORCE, 31.5)
+                val simG = intent.getDoubleExtra(EXTRA_GFORCE, SIMULATED_FALL_MPS2)
                 Log.d(TAG, "Test Mode Fall dispatched -> G=$simG, FakeHR=$fakeHr, safeZone=$forceSafe")
                 sendFallToReasoningAgent(
                     peakGForce = simG,
@@ -282,7 +290,7 @@ class SensorMonitorService : Service(), SensorEventListener {
                     notes = "Direct SOS panic trigger"
                 )
                 sendJsonOverWebSocket(gson.toJson(sosPayload))
-                wakeDeviceAndLaunchEmergencyActivity(30.0, fakeHr, false)
+                wakeDeviceAndLaunchEmergencyActivity(30.0, fakeHr, false, "MANUAL_SOS")
                 return START_STICKY
             }
             else -> {
@@ -300,14 +308,26 @@ class SensorMonitorService : Service(), SensorEventListener {
         }
         isMonitoringActive = true
 
+        val canReadHeartRate = heartRateSensor != null && ContextCompat.checkSelfPermission(
+            this, android.Manifest.permission.BODY_SENSORS
+        ) == PackageManager.PERMISSION_GRANTED
         val notification = buildMonitorNotification()
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(
-                    MONITOR_NOTIFICATION_ID,
-                    notification,
-                    ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
-                )
+                val locationType = ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+                if (canReadHeartRate && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                    try {
+                        startForeground(
+                            MONITOR_NOTIFICATION_ID, notification,
+                            locationType or ServiceInfo.FOREGROUND_SERVICE_TYPE_HEALTH
+                        )
+                    } catch (e: SecurityException) {
+                        Log.w(TAG, "Health foreground service unavailable", e)
+                        startForeground(MONITOR_NOTIFICATION_ID, notification, locationType)
+                    }
+                } else {
+                    startForeground(MONITOR_NOTIFICATION_ID, notification, locationType)
+                }
             } else {
                 startForeground(MONITOR_NOTIFICATION_ID, notification)
             }
@@ -317,6 +337,16 @@ class SensorMonitorService : Service(), SensorEventListener {
 
         accelerometer?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
+        }
+
+        if (canReadHeartRate) {
+            try {
+                heartRateRegistered = sensorManager.registerListener(
+                    this, heartRateSensor, SensorManager.SENSOR_DELAY_NORMAL
+                )
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Heart-rate sensor unavailable", e)
+            }
         }
 
         val fineGranted = ContextCompat.checkSelfPermission(
@@ -368,6 +398,10 @@ class SensorMonitorService : Service(), SensorEventListener {
     private fun stopMonitoring() {
         isMonitoringActive = false
         isWsConnected = false
+        heartRateRegistered = false
+        lastHeartRateSampleMs = null
+        accelerationPeak = null
+        pendingPayloadJson = null
         try {
             handler.removeCallbacks(telemetryTicker)
             sensorManager.unregisterListener(this)
@@ -384,39 +418,53 @@ class SensorMonitorService : Service(), SensorEventListener {
 
     private fun connectTelemetryWebSocket() {
         val url = prefs.getWsTelemetryUrl()
-        telemetryWebSocket?.close(1000, "Reconnecting")
-        telemetryWebSocket = null
-
         val request = Request.Builder().url(url).build()
+        if (telemetryWebSocket?.request()?.url == request.url) return
+        telemetryWebSocket?.close(1000, "Reconnecting")
+        isWsConnected = false
+        accelerationPeak = null
+
         telemetryWebSocket = httpClient.newWebSocket(request, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.d(TAG, "Telemetry WebSocket connected to $url")
-                isWsConnected = true
-                pendingPayloadJson?.let {
-                    webSocket.send(it)
-                    pendingPayloadJson = null
+                handler.post {
+                    if (webSocket !== telemetryWebSocket) return@post
+                    Log.d(TAG, "Telemetry WebSocket connected to $url")
+                    isWsConnected = true
+                    pendingPayloadJson?.let {
+                        if (webSocket.send(it)) pendingPayloadJson = null
+                    }
+                    transmitTelemetry(force = true)
                 }
-                broadcastUiUpdate(lastGForceSample)
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                handleServerAgentReply(text)
+                handler.post {
+                    if (webSocket === telemetryWebSocket) handleServerAgentReply(text)
+                }
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                isWsConnected = false
-                broadcastUiUpdate(lastGForceSample)
+                handleDisconnectedSocket(webSocket)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                isWsConnected = false
                 Log.w(TAG, "Telemetry WebSocket error: ${t.message}. Retrying in 4s...")
-                broadcastUiUpdate(lastGForceSample)
-                handler.postDelayed({
-                    if (isMonitoringActive) connectTelemetryWebSocket()
-                }, 4000L)
+                handleDisconnectedSocket(webSocket)
             }
         })
+    }
+
+    private fun handleDisconnectedSocket(socket: WebSocket) {
+        handler.post {
+            if (socket !== telemetryWebSocket) return@post
+            isWsConnected = false
+            accelerationPeak = null
+            telemetryWebSocket = null
+            broadcastUiUpdate(lastGForceSample)
+            handler.postDelayed({
+                if (isMonitoringActive && telemetryWebSocket == null) connectTelemetryWebSocket()
+            }, 4000L)
+        }
     }
 
     private fun handleServerAgentReply(text: String) {
@@ -429,6 +477,11 @@ class SensorMonitorService : Service(), SensorEventListener {
                 latestAgentState = json.get("agent_state")?.asString ?: latestAgentState
                 val action = json.get("action")?.asString ?: "MONITOR"
 
+                json.getAsJsonObject("thresholds")?.let { thresholds ->
+                    thresholds.get("impact_threshold")?.asFloat?.let(fallEngine::setThreshold)
+                    latestHrThreshold = thresholds.get("hr_threshold_bpm")?.asFloat ?: latestHrThreshold
+                }
+
                 val decisionObj = json.getAsJsonObject("decision")
                 val peakG = decisionObj?.get("g_force")?.asDouble ?: lastGForceSample
                 val insideSafe = decisionObj?.get("in_safe_zone")?.asBoolean ?: inSafeZone
@@ -437,9 +490,13 @@ class SensorMonitorService : Service(), SensorEventListener {
                 broadcastUiUpdate(lastGForceSample)
 
                 if (action == "TRIGGER_EMERGENCY_CALL") {
-                    Log.w(TAG, "Reasoning Agent confirmed TRUE_EMERGENCY! Waking EmergencyActivity.")
-                    handler.post {
-                        wakeDeviceAndLaunchEmergencyActivity(peakG, latestSyncedHrBpm, insideSafe)
+                    val incident = decisionObj?.get("incident_id")?.takeUnless { it.isJsonNull }?.asString
+                    val reason = decisionObj?.get("trigger_reason")?.takeUnless { it.isJsonNull }?.asString
+                    val localSosAcknowledged = reason == "MANUAL_SOS" && json.has("thresholds")
+                    if (!localSosAcknowledged && (incident == null || incident != lastLaunchedIncident)) {
+                        lastLaunchedIncident = incident
+                        Log.w(TAG, "Emergency ${reason ?: "confirmed"}: $latestAgentReasoning")
+                        wakeDeviceAndLaunchEmergencyActivity(peakG, latestSyncedHrBpm, insideSafe, reason)
                     }
                 }
             }
@@ -450,41 +507,59 @@ class SensorMonitorService : Service(), SensorEventListener {
 
     private fun sendJsonOverWebSocket(payload: String) {
         val ws = telemetryWebSocket
-        if (ws != null && isWsConnected) {
-            ws.send(payload)
-        } else {
+        if (ws == null || !isWsConnected || !ws.send(payload)) {
             pendingPayloadJson = payload
-            connectTelemetryWebSocket()
+            if (ws == null) connectTelemetryWebSocket()
         }
     }
 
     override fun onSensorChanged(event: SensorEvent?) {
-        if (event == null || event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
+        if (event == null || !isMonitoringActive) return
+        if (event.sensor.type == Sensor.TYPE_HEART_RATE) {
+            val bpm = event.values[0]
+            lastHeartRateBpm = bpm
+            lastHeartRateSampleMs = if (bpm.isFinite() && bpm > 0 && event.accuracy > SensorManager.SENSOR_STATUS_UNRELIABLE) {
+                event.timestamp / 1_000_000L
+            } else {
+                null
+            }
+            // Forward every HR event, including a brief low value or loss of contact.
+            transmitTelemetry(force = true)
+            return
+        }
+        if (event.sensor.type != Sensor.TYPE_ACCELEROMETER) return
 
         lastAccelX = event.values[0]
         lastAccelY = event.values[1]
         lastAccelZ = event.values[2]
 
         lastGForceSample = fallEngine.processSensorSample(lastAccelX, lastAccelY, lastAccelZ)
+        if (isWsConnected) {
+            accelerationPeak = maxOf(accelerationPeak ?: lastGForceSample, lastGForceSample)
+        }
         transmitTelemetry()
     }
 
     /** Sends the current sensor + GPS snapshot, throttled unless forced. */
     private fun transmitTelemetry(force: Boolean = false) {
-        val now = System.currentTimeMillis()
+        val now = SystemClock.elapsedRealtime()
         if (!force && now - lastTelemetrySendTime < 250) return
         lastTelemetrySendTime = now
+        val sampleMs = lastHeartRateSampleMs?.takeIf { now - it in 0L until MAX_HR_SAMPLE_AGE_MS }
 
         val telemetry = TelemetryData(
             type = "TELEMETRY",
-            timestamp = now,
+            timestamp = System.currentTimeMillis(),
             deviceId = prefs.getDeviceId(),
             gForce = lastGForceSample,
+            accelerationPeakMps2 = accelerationPeak ?: 0.0,
             accelX = lastAccelX,
             accelY = lastAccelY,
             accelZ = lastAccelZ,
-            heartRateBpm = 0f, // Server fuses live HR-IMU Dataset sample
-            hrSource = "DATASET_SYNC",
+            heartRateBpm = if (sampleMs != null) lastHeartRateBpm else 0f,
+            hrSource = if (heartRateRegistered) LIVE_HR_SOURCE else "DATASET_SYNC",
+            hrSampleElapsedMs = sampleMs,
+            hrSampleAgeMs = sampleMs?.let { now - it },
             hasGpsFix = hasRealGpsFix,
             latitude = if (hasRealGpsFix) currentLat else 0.0,
             longitude = if (hasRealGpsFix) currentLon else 0.0,
@@ -495,8 +570,8 @@ class SensorMonitorService : Service(), SensorEventListener {
             safeZoneEnabled = prefs.isSafeZoneEnabled
         )
 
-        if (isWsConnected) {
-            telemetryWebSocket?.send(gson.toJson(telemetry))
+        if (isWsConnected && telemetryWebSocket?.send(gson.toJson(telemetry)) == true) {
+            accelerationPeak = null
         }
         broadcastUiUpdate(lastGForceSample)
     }
@@ -519,6 +594,8 @@ class SensorMonitorService : Service(), SensorEventListener {
             putExtra("IN_SAFE_ZONE", inSafeZone)
             putExtra("DISTANCE_SAFE", distanceToSafeZone)
             putExtra("HEART_RATE_BPM", latestSyncedHrBpm)
+            putExtra("IMPACT_THRESHOLD", fallEngine.getThreshold())
+            putExtra("HR_THRESHOLD", latestHrThreshold)
             putExtra("HR_SOURCE", latestHrSource)
             putExtra("AGENT_STATE", latestAgentState)
             putExtra("AGENT_REASONING", latestAgentReasoning)
@@ -527,7 +604,14 @@ class SensorMonitorService : Service(), SensorEventListener {
         sendBroadcast(localIntent)
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
+        if (isMonitoringActive && sensor?.type == Sensor.TYPE_HEART_RATE &&
+            accuracy <= SensorManager.SENSOR_STATUS_UNRELIABLE
+        ) {
+            lastHeartRateSampleMs = null
+            transmitTelemetry(force = true)
+        }
+    }
 
     private fun sendFallToReasoningAgent(
         peakGForce: Double,
@@ -571,7 +655,9 @@ class SensorMonitorService : Service(), SensorEventListener {
         sendJsonOverWebSocket(gson.toJson(alertPayload))
     }
 
-    private fun wakeDeviceAndLaunchEmergencyActivity(peakGForce: Double, syncedHrBpm: Float, insideSafeZone: Boolean) {
+    private fun wakeDeviceAndLaunchEmergencyActivity(
+        peakGForce: Double, syncedHrBpm: Float, insideSafeZone: Boolean, triggerReason: String?
+    ) {
         try {
             wakeLock?.acquire(30000L)
         } catch (e: Exception) {
@@ -598,10 +684,16 @@ class SensorMonitorService : Service(), SensorEventListener {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val detail = when (triggerReason) {
+            "SUSTAINED_HIGH_HR" -> "Sustained heart rate: ${"%.0f".format(syncedHrBpm)} BPM"
+            "EXTREME_IMPACT" -> "Extreme impact: ${"%.1f".format(peakGForce)} m/s²"
+            "MANUAL_SOS" -> "Manual SOS"
+            else -> "Impact: ${"%.1f".format(peakGForce)} m/s²"
+        }
         val notification = NotificationCompat.Builder(this, CHANNEL_ID_EMERGENCY)
             .setSmallIcon(R.drawable.ic_emergency)
-            .setContentTitle("🚨 SYNCED EMERGENCY DETECTED!")
-            .setContentText("Impact: ${"%.1f".format(peakGForce)} m/s² + HR: ${"%.0f".format(syncedHrBpm)} BPM. Starting WebRTC…")
+            .setContentTitle("🚨 EMERGENCY DETECTED!")
+            .setContentText("$detail. Starting WebRTC…")
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_ALARM)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -655,7 +747,7 @@ class SensorMonitorService : Service(), SensorEventListener {
                 "Critical Emergency Alarm & Full-Screen Alerts",
                 NotificationManager.IMPORTANCE_HIGH
             ).apply {
-                description = "Wakes device when Motion + Heart Rate synchronize."
+                description = "Wakes the device when an emergency is detected."
                 enableVibration(true)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }

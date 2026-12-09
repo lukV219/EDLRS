@@ -16,14 +16,14 @@ from collections import deque
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional, Set
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Request
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel
 
 from database import init_db, log_telemetry, get_recent_decisions, get_recent_telemetry
-from decision_agent import EmergencyDecisionAgent
+from decision_agent import EmergencyDecisionAgent, LIVE_HR_SOURCE, live_heart_rate
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("AIoT_Server")
@@ -247,9 +247,6 @@ init_db()
 # Initialize HR-IMU Dataset Engine & Multimodal Reasoning Agent
 hr_dataset = HeartRateDatasetEngine()
 agent = EmergencyDecisionAgent(
-    impact_threshold=25.0,
-    hr_threshold_bpm=115.0,
-    sync_window_sec=8.0,
     # Safe zone is unset until the dashboard/user configures it (no dummy coords).
     safe_lat=None,
     safe_lon=None,
@@ -258,6 +255,15 @@ agent = EmergencyDecisionAgent(
     # A fall event must reach 60/100 on the explainable fall signature.
     fall_score_threshold=60.0,
 )
+
+def current_thresholds() -> Dict[str, float]:
+    return {
+        "impact_threshold": agent.impact_threshold,
+        "extreme_impact_threshold": agent.extreme_impact_threshold,
+        "hr_threshold_bpm": agent.hr_threshold_bpm,
+        "hr_duration_sec": agent.hr_duration_sec,
+    }
+
 
 # Active WebSocket connections
 dashboard_sockets: Set[WebSocket] = set()
@@ -289,10 +295,7 @@ async def hr_dataset_heartbeat_loop():
                     "type": "HR_DATASET_TICK",
                     "hr_sample": hr_sample,
                     "android_connected": len(android_telemetry_sockets) > 0,
-                    "thresholds": {
-                        "impact_threshold": agent.impact_threshold,
-                        "hr_threshold_bpm": agent.hr_threshold_bpm,
-                    },
+                    "thresholds": current_thresholds(),
                 })
         except Exception as e:
             logger.debug(f"HR heartbeat tick error: {e}")
@@ -344,6 +347,8 @@ class SafeZoneConfig(BaseModel):
 class ThresholdConfig(BaseModel):
     impact_threshold: float
     hr_threshold_bpm: float
+    extreme_impact_threshold: Optional[float] = None
+    hr_duration_sec: Optional[float] = None
 
 
 class DatasetScenarioRequest(BaseModel):
@@ -357,7 +362,7 @@ class RemoteCommand(BaseModel):
 
 class SimulationRequest(BaseModel):
     type: str = "FALL_TRIGGER"
-    g_force: float = 32.4
+    g_force: float = 38.0
     heart_rate_bpm: float = 148.0
     hrv_rmssd_ms: float = 11.5
     accel_x: float = 18.2
@@ -405,8 +410,7 @@ async def serve_dashboard(request: Request):
             "safe_radius": agent.safe_radius_meters,
             "safe_zone_enabled": agent.enable_safe_zone,
             "safe_zone_configured": agent.safe_zone_configured,
-            "impact_threshold": agent.impact_threshold,
-            "hr_threshold_bpm": agent.hr_threshold_bpm,
+            **current_thresholds(),
             "scenarios": hr_dataset.list_scenarios(),
             "active_scenario": hr_dataset.active_scenario,
         },
@@ -423,8 +427,7 @@ async def health_check():
         "all_ips": lan_ips,
         "port": SERVER_PORT,
         "active_hr_scenario": hr_dataset.active_scenario,
-        "impact_threshold": agent.impact_threshold,
-        "hr_threshold_bpm": agent.hr_threshold_bpm,
+        **current_thresholds(),
         "safe_zone": {
             "lat": agent.safe_lat,
             "lon": agent.safe_lon,
@@ -497,16 +500,20 @@ async def update_safe_zone(config: SafeZoneConfig):
 
 @app.post("/api/config/thresholds")
 async def update_thresholds(cfg: ThresholdConfig):
-    """Update motion impact and heart-rate thresholds dynamically."""
-    agent.impact_threshold = cfg.impact_threshold
-    agent.hr_threshold_bpm = cfg.hr_threshold_bpm
-    logger.info(f"Agent thresholds updated: Motion >= {cfg.impact_threshold} m/s², HR >= {cfg.hr_threshold_bpm} BPM")
-    await broadcast_to_dashboards({
-        "type": "THRESHOLD_UPDATE",
-        "impact_threshold": agent.impact_threshold,
-        "hr_threshold_bpm": agent.hr_threshold_bpm,
-    })
-    return {"status": "success", "impact_threshold": agent.impact_threshold, "hr_threshold_bpm": agent.hr_threshold_bpm}
+    """Apply the detector settings together so a rejected update changes nothing."""
+    try:
+        agent.configure_thresholds(
+            cfg.impact_threshold,
+            cfg.extreme_impact_threshold if cfg.extreme_impact_threshold is not None else agent.extreme_impact_threshold,
+            cfg.hr_threshold_bpm,
+            cfg.hr_duration_sec if cfg.hr_duration_sec is not None else agent.hr_duration_sec,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    thresholds = current_thresholds()
+    logger.info("Agent thresholds updated: %s", thresholds)
+    await broadcast_to_dashboards({"type": "THRESHOLD_UPDATE", **thresholds})
+    return {"status": "success", **thresholds}
 
 
 @app.post("/api/simulate")
@@ -605,7 +612,16 @@ async def ws_telemetry_endpoint(websocket: WebSocket):
             hr_mode = data.get("hr_source", "DATASET_SYNC")
             hr_sample = hr_dataset.get_current_sample(advance_if_due=True)
 
-            if hr_mode == "FAKE_TEST_HR" and float(data.get("heart_rate_bpm", 0.0)) > 0:
+            if hr_mode == LIVE_HR_SOURCE:
+                effective_hr = live_heart_rate(data)
+                data["heart_rate_bpm"] = effective_hr or 0.0
+                data["hrv_rmssd_ms"] = 0.0  # Android's BPM sensor does not measure HRV.
+                hr_sample_for_ui = {
+                    "hr_bpm": effective_hr,
+                    "hr_source": LIVE_HR_SOURCE,
+                    "activity_label": "Android heart-rate sensor",
+                }
+            elif hr_mode == "FAKE_TEST_HR" and float(data.get("heart_rate_bpm", 0.0)) > 0:
                 # Use the Android Test Mode's simulated heart rate
                 effective_hr = float(data["heart_rate_bpm"])
                 hr_sample_for_ui = {
@@ -629,7 +645,7 @@ async def ws_telemetry_endpoint(websocket: WebSocket):
             log_telemetry(data)
 
             # Evaluate through Multimodal AI Reasoning Agent
-            decision = agent.evaluate(data)
+            decision = agent.evaluate(data, hr_stream=websocket)
             latest_decision = decision
 
             # Reply back to Android with synced BPM + Reasoning Agent Decision
@@ -640,6 +656,7 @@ async def ws_telemetry_endpoint(websocket: WebSocket):
                 "agent_state": decision["state"],
                 "action": "TRIGGER_EMERGENCY_CALL" if decision["should_wake_android"] else "MONITOR",
                 "decision": decision,
+                "thresholds": current_thresholds(),
             }
             await websocket.send_text(json.dumps(ack_payload))
 
@@ -663,6 +680,8 @@ async def ws_telemetry_endpoint(websocket: WebSocket):
     except Exception as e:
         android_telemetry_sockets.discard(websocket)
         logger.error(f"Error in telemetry websocket: {e}")
+    finally:
+        agent.reset_heart_rate(websocket)
 
 
 @app.websocket("/ws/dashboard")
@@ -677,7 +696,12 @@ async def ws_dashboard_endpoint(websocket: WebSocket):
         "type": "INITIAL_STATE",
         "telemetry": latest_telemetry,
         "decision": latest_decision,
-        "hr_sample": hr_sample,
+        "hr_sample": {
+            "hr_bpm": latest_telemetry.get("heart_rate_bpm"),
+            "hr_source": LIVE_HR_SOURCE,
+            "activity_label": "Android heart-rate sensor",
+        } if latest_telemetry.get("hr_source") == LIVE_HR_SOURCE else hr_sample,
+        "thresholds": current_thresholds(),
         "android_connected": len(android_telemetry_sockets) > 0,
         "safe_zone": {
             "lat": agent.safe_lat,

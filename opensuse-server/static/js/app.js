@@ -18,6 +18,7 @@ let isSirenMuted = false;
 let audioContext = null;
 let sirenOscillator = null;
 let sirenAutoStopTimer = null;
+let lastAlarmIncident = null;
 let sirenArmed = true; // one short beep burst per emergency session; re-armed on dismiss
 let isDatasetPlaying = true;
 
@@ -48,8 +49,15 @@ function appendLiveDecision(d) {
 }
 
 // Thresholds
-let motionThreshold = 25.0;
-let hrThresholdBpm = 115.0;
+const thresholdFields = {
+    impact_threshold: 'inputMotionThresh',
+    extreme_impact_threshold: 'inputExtremeThresh',
+    hr_threshold_bpm: 'inputHrThresh',
+    hr_duration_sec: 'inputHrDuration'
+};
+let motionThreshold;
+let extremeImpactThreshold;
+let hrThresholdBpm;
 
 // Telemetry & Map Coordinates (null until a real GPS fix arrives — no dummy fallback)
 let currentDeviceLat = null;
@@ -65,6 +73,7 @@ let hrChart = null;
 const MAX_CHART_SAMPLES = 50;
 const chartLabels = Array(MAX_CHART_SAMPLES).fill('');
 const gForceData = Array(MAX_CHART_SAMPLES).fill(9.8);
+const accelerationPeakData = Array(MAX_CHART_SAMPLES).fill(null);
 const accelXData = Array(MAX_CHART_SAMPLES).fill(0.0);
 const accelYData = Array(MAX_CHART_SAMPLES).fill(0.0);
 const accelZData = Array(MAX_CHART_SAMPLES).fill(9.8);
@@ -77,8 +86,9 @@ let safeZoneCircle = null;
 let isMapAvailable = false;
 
 document.addEventListener('DOMContentLoaded', async () => {
-    motionThreshold = parseFloat(document.getElementById('inputMotionThresh').value) || 25.0;
-    hrThresholdBpm = parseFloat(document.getElementById('inputHrThresh').value) || 115.0;
+    motionThreshold = Number(document.getElementById(thresholdFields.impact_threshold).value);
+    extremeImpactThreshold = Number(document.getElementById(thresholdFields.extreme_impact_threshold).value);
+    hrThresholdBpm = Number(document.getElementById(thresholdFields.hr_threshold_bpm).value);
 
     await loadServerConfig();
     initCharts();
@@ -110,7 +120,7 @@ function initCharts() {
             labels: chartLabels,
             datasets: [
                 {
-                    label: 'Total G-Force (m/s²)',
+                    label: 'Raw acceleration (m/s²)',
                     data: gForceData,
                     borderColor: '#00e5ff',
                     backgroundColor: 'rgba(0, 229, 255, 0.09)',
@@ -120,13 +130,28 @@ function initCharts() {
                     pointRadius: 0
                 },
                 {
-                    label: 'Motion Threshold',
+                    label: 'Ordinary impact threshold',
                     data: Array(MAX_CHART_SAMPLES).fill(motionThreshold),
                     borderColor: '#ff1744',
                     borderWidth: 1.5,
                     borderDash: [5, 5],
                     pointRadius: 0,
                     fill: false
+                },
+                {
+                    label: 'Extreme impact threshold',
+                    data: Array(MAX_CHART_SAMPLES).fill(extremeImpactThreshold),
+                    borderColor: '#ff5252',
+                    borderWidth: 1.5,
+                    borderDash: [2, 4],
+                    pointRadius: 0
+                },
+                {
+                    label: 'Between-sample peak (m/s²)',
+                    data: accelerationPeakData,
+                    backgroundColor: '#00e5ff',
+                    showLine: false,
+                    pointRadius: 2
                 },
                 {
                     label: 'X',
@@ -161,7 +186,7 @@ function initCharts() {
             scales: {
                 y: {
                     min: 0,
-                    max: 45,
+                    max: 70,
                     grid: { color: 'rgba(33, 48, 77, 0.45)' },
                     ticks: { color: '#64748b', font: { family: 'JetBrains Mono', size: 10 } }
                 },
@@ -218,35 +243,83 @@ function initCharts() {
             }
         }
     });
+    updateThresholdLines();
 }
 
-function updateAccelChart(g, x, y, z) {
+const lastAxisReduction = new WeakMap();
+
+function updateChartRange(chart, normalMin, normalMax, now = performance.now()) {
+    let low = normalMin;
+    let high = normalMin;
+    chart.data.datasets.forEach((dataset, index) => {
+        if (!chart.isDatasetVisible(index)) return;
+        for (const value of dataset.data) {
+            if (!Number.isFinite(value)) continue;
+            low = Math.min(low, value);
+            high = Math.max(high, value);
+        }
+    });
+
+    const axis = chart.options.scales.y;
+    const step = 10;
+    const headroom = Math.max(5, (high - low) * 0.12);
+    const wantedMax = Math.max(normalMax, Math.ceil((high + headroom) / step) * step);
+    const wantedMin = low < normalMin ? Math.floor((low - 5) / step) * step : normalMin;
+    const oldMin = axis.min;
+    const oldMax = axis.max;
+
+    // Expand before drawing the new point. Tighten in steps after peaks age out.
+    if (wantedMax > oldMax) axis.max = wantedMax;
+    if (wantedMin < oldMin) axis.min = wantedMin;
+    if (now - (lastAxisReduction.get(chart) ?? -Infinity) >= 500 &&
+        (wantedMax < oldMax || wantedMin > oldMin)) {
+        const reduction = Math.max(step, Math.floor((oldMax - oldMin) * 0.2 / step) * step);
+        if (wantedMax < oldMax) axis.max = Math.max(wantedMax, oldMax - reduction);
+        if (wantedMin > oldMin) axis.min = Math.min(wantedMin, oldMin + reduction);
+        lastAxisReduction.set(chart, now);
+    }
+    chart.update('none');
+}
+
+function updateAccelChart(g, x, y, z, peak) {
     gForceData.shift();
     gForceData.push(g);
+    accelerationPeakData.shift();
+    accelerationPeakData.push(Number.isFinite(peak) && peak > g ? peak : null);
     accelXData.shift();
     accelXData.push(x);
     accelYData.shift();
     accelYData.push(y);
     accelZData.shift();
     accelZData.push(z);
-    accelChart.update('none');
+    updateChartRange(accelChart, 0, 70);
 }
 
 function updateHrChart(bpm) {
-    if (!bpm || bpm <= 0) return;
     hrBpmData.shift();
-    hrBpmData.push(bpm);
-    hrChart.update('none');
+    hrBpmData.push(Number.isFinite(bpm) && bpm > 0 ? bpm : null);
+    updateChartRange(hrChart, 45, 185);
+}
+
+function applyThresholds(thresholds) {
+    for (const [field, id] of Object.entries(thresholdFields)) {
+        document.getElementById(id).value = thresholds[field];
+    }
+    motionThreshold = thresholds.impact_threshold;
+    extremeImpactThreshold = thresholds.extreme_impact_threshold;
+    hrThresholdBpm = thresholds.hr_threshold_bpm;
+    updateThresholdLines();
 }
 
 function updateThresholdLines() {
     if (accelChart) {
         accelChart.data.datasets[1].data = Array(MAX_CHART_SAMPLES).fill(motionThreshold);
-        accelChart.update('none');
+        accelChart.data.datasets[2].data = Array(MAX_CHART_SAMPLES).fill(extremeImpactThreshold);
+        updateChartRange(accelChart, 0, 70);
     }
     if (hrChart) {
         hrChart.data.datasets[1].data = Array(MAX_CHART_SAMPLES).fill(hrThresholdBpm);
-        hrChart.update('none');
+        updateChartRange(hrChart, 45, 185);
     }
 }
 
@@ -416,8 +489,21 @@ function initWebSockets() {
 }
 
 function updateHeartRateUI(hr) {
-    if (!hr || !hr.hr_bpm) return;
+    if (!hr) return;
     const bpm = Number(hr.hr_bpm);
+    if (!Number.isFinite(bpm) || bpm <= 0) {
+        for (const id of ['chipHrBpm', 'hrBigBpm', 'hrDelta', 'hrRrInterval', 'hrvRmssd', 'fusionHrVal']) {
+            document.getElementById(id).innerText = '—';
+        }
+        document.getElementById('chipHrBpm').className = 'chip-hr';
+        document.getElementById('hrBigBpm').className = 'hr-big-num';
+        document.getElementById('nodeHr').className = 'fusion-node';
+        document.getElementById('fusionHrStatus').innerText = 'HR UNAVAILABLE';
+        document.getElementById('hrSourceLabel').innerText = hr.hr_source || '—';
+        document.getElementById('datasetActivityLabel').innerText = hr.activity_label || '';
+        updateHrChart(null);
+        return;
+    }
     const isHigh = bpm >= hrThresholdBpm;
 
     document.getElementById('chipHrBpm').innerText = `${bpm.toFixed(0)} BPM`;
@@ -432,7 +518,8 @@ function updateHeartRateUI(hr) {
     document.getElementById('hrDelta').innerText = `Δ ${sign}${delta.toFixed(1)} vs base`;
 
     document.getElementById('hrRrInterval').innerText = `${(hr.rr_interval_ms || (60000 / bpm)).toFixed(0)} ms`;
-    document.getElementById('hrvRmssd').innerText = `${(hr.hrv_rmssd_ms || 32.0).toFixed(1)} ms`;
+    document.getElementById('hrvRmssd').innerText = Number.isFinite(hr.hrv_rmssd_ms)
+        ? `${hr.hrv_rmssd_ms.toFixed(1)} ms` : '—';
     document.getElementById('hrSourceLabel').innerText = (hr.hr_source || 'DATASET').replace('HR_IMU_DATASET:', '');
 
     if (hr.activity_label) {
@@ -480,11 +567,7 @@ function handleDashboardMessage(msg) {
     }
 
     if (msg.type === "THRESHOLD_UPDATE") {
-        motionThreshold = msg.impact_threshold;
-        hrThresholdBpm = msg.hr_threshold_bpm;
-        document.getElementById('inputMotionThresh').value = motionThreshold;
-        document.getElementById('inputHrThresh').value = hrThresholdBpm;
-        updateThresholdLines();
+        applyThresholds(msg);
         return;
     }
 
@@ -502,6 +585,8 @@ function handleDashboardMessage(msg) {
         const t = msg.telemetry || {};
         const d = msg.decision || {};
         const hr = msg.hr_sample;
+
+        if (msg.type === "INITIAL_STATE" && msg.thresholds) applyThresholds(msg.thresholds);
 
         if (msg.type === "INITIAL_STATE" && msg.safe_zone) {
             applySafeZoneConfig(msg.safe_zone);
@@ -531,13 +616,17 @@ function handleDashboardMessage(msg) {
             document.getElementById('valY').innerText = (t.accel_y || 0).toFixed(2);
             document.getElementById('valZ').innerText = (t.accel_z || 0).toFixed(2);
 
-            const isMotionHigh = gForce >= motionThreshold;
+            const intervalPeak = Number(t.acceleration_peak_mps2);
+            const peak = Math.max(gForce, Number.isFinite(intervalPeak) ? intervalPeak : gForce);
+            const isMotionHigh = peak >= motionThreshold;
             const nodeMotion = document.getElementById('nodeMotion');
             document.getElementById('fusionMotionVal').innerText = `${gForce.toFixed(1)} m/s²`;
-            document.getElementById('fusionMotionStatus').innerText = isMotionHigh ? `IMPACT (≥ ${motionThreshold})` : 'NORMAL MOTION';
+            document.getElementById('fusionMotionStatus').innerText = peak >= extremeImpactThreshold
+                ? `EXTREME IMPACT (≥ ${extremeImpactThreshold})`
+                : isMotionHigh ? `IMPACT (≥ ${motionThreshold})` : 'NORMAL MOTION';
             nodeMotion.className = isMotionHigh ? 'fusion-node triggered' : 'fusion-node';
 
-            updateAccelChart(gForce, t.accel_x || 0, t.accel_y || 0, t.accel_z || 0);
+            updateAccelChart(gForce, t.accel_x || 0, t.accel_y || 0, t.accel_z || 0, intervalPeak);
         }
 
         if (t.latitude !== undefined && t.longitude !== undefined) {
@@ -566,13 +655,20 @@ function handleAgentDecision(d) {
     if (d.state === "TRUE_EMERGENCY") {
         isEmergencyActive = true;
         badge.className = 'status-indicator-badge emergency-state-badge active-emergency';
-        stateText.innerText = `🚨 FALL EMERGENCY (${(d.confidence * 100).toFixed(0)}%)`;
+        const triggerLabels = {
+            CONFIRMED_FALL: 'Confirmed fall',
+            EXTREME_IMPACT: 'Extreme impact',
+            SUSTAINED_HIGH_HR: 'Sustained high heart rate',
+            MANUAL_SOS: 'Manual SOS'
+        };
+        const triggerLabel = triggerLabels[d.trigger_reason] || 'Emergency';
+        stateText.innerText = `🚨 ${triggerLabel} (${(d.confidence * 100).toFixed(0)}%)`;
 
         nodeAgent.className = 'fusion-node fusion-result triggered';
         agentVal.innerText = 'TRUE EMERGENCY';
         agentSub.innerText = d.action === 'EMERGENCY_LATCHED'
             ? 'Incident active — awaiting cancel'
-            : 'Fall signature confirmed! Alert sent';
+            : `${triggerLabel}. Alert sent`;
 
         document.getElementById('valPeakG').innerText = `${d.g_force.toFixed(1)} m/s²`;
         document.getElementById('hudGForce').innerText = `Impact: ${d.g_force.toFixed(1)} m/s²`;
@@ -584,7 +680,9 @@ function handleAgentDecision(d) {
                 : 'GPS: acquiring fix…';
 
         document.getElementById('webrtcCallCard').classList.add('alarm-active');
-        if (sirenArmed) {
+        const newAlarm = d.incident_id ? d.incident_id !== lastAlarmIncident : sirenArmed;
+        if (newAlarm) {
+            lastAlarmIncident = d.incident_id || null;
             sirenArmed = false;
             playEmergencySiren();
         }
@@ -630,7 +728,7 @@ function handleAgentDecision(d) {
             stateText.innerText = `ELEVATED HR WATCH`;
             nodeAgent.className = 'fusion-node fusion-result';
             agentVal.innerText = 'HR WATCH';
-            agentSub.innerText = 'High HR — no fall event';
+            agentSub.innerText = 'Monitoring heart-rate duration';
         }
         appendLiveDecision(d);
 
@@ -640,7 +738,7 @@ function handleAgentDecision(d) {
             stateText.innerText = 'AGENT: MONITORING';
             nodeAgent.className = 'fusion-node fusion-result';
             agentVal.innerText = 'MONITORING';
-            agentSub.innerText = 'Fall signature required';
+            agentSub.innerText = 'Monitoring emergency triggers';
         }
     }
 }
@@ -876,13 +974,30 @@ function initControls() {
 
     // Apply thresholds
     document.getElementById('btnApplyThresholds').addEventListener('click', async () => {
-        const imp = parseFloat(document.getElementById('inputMotionThresh').value) || 25.0;
-        const hr = parseFloat(document.getElementById('inputHrThresh').value) || 115.0;
-        await fetch('/api/config/thresholds', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ impact_threshold: imp, hr_threshold_bpm: hr })
-        });
+        const payload = {};
+        for (const [field, id] of Object.entries(thresholdFields)) {
+            const input = document.getElementById(id);
+            input.setCustomValidity('');
+            if (!input.reportValidity()) return;
+            payload[field] = input.valueAsNumber;
+        }
+        const extremeInput = document.getElementById(thresholdFields.extreme_impact_threshold);
+        if (payload.extreme_impact_threshold <= payload.impact_threshold) {
+            extremeInput.setCustomValidity('Must exceed the ordinary impact threshold.');
+            extremeInput.reportValidity();
+            return;
+        }
+        try {
+            const response = await fetch('/api/config/thresholds', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(payload)
+            });
+            if (!response.ok) throw new Error('The server rejected the threshold settings.');
+            applyThresholds(await response.json());
+        } catch (error) {
+            window.alert(error.message);
+        }
     });
 
     // Dataset Scenario selector
@@ -962,14 +1077,14 @@ function initControls() {
 
     document.getElementById('simSyncedEmergency').addEventListener('click', () => runBackendSimulation({
         type: "FALL_TRIGGER",
-        g_force: 32.4,
+        g_force: 38.0,
         heart_rate_bpm: 148.0,
         hrv_rmssd_ms: 10.5,
         accel_x: 18.2, accel_y: 12.1, accel_z: 23.8,
         latitude: simLat(), longitude: simLon(),
         in_safe_zone: false,
         trigger_source: "MANUAL_TEST",
-        impact_peak_g: 32.4,
+        impact_peak_g: 38.0,
         impact_duration_ms: 120,
         impact_impulse: 3.4,
         free_fall_detected: true,

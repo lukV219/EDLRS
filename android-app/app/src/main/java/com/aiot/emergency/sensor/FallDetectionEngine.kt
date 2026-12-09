@@ -7,6 +7,7 @@ import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.max
 import kotlin.math.sqrt
+import com.aiot.emergency.utils.PreferencesManager
 
 /**
  * Physical fall-signature detector (v2).
@@ -27,7 +28,7 @@ import kotlin.math.sqrt
  * features instead of guessing from a single G-force number.
  */
 class FallDetectionEngine(
-    private var impactThreshold: Float = 25.0f,
+    private var impactThreshold: Float = PreferencesManager.DEFAULT_GFORCE_THRESHOLD,
     private val onFallConfirmed: (FallFeatures) -> Unit
 ) {
 

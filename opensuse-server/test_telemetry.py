@@ -77,14 +77,14 @@ async def main():
 
         await asyncio.sleep(0.5)
 
-        # 3. Synced Fall + High HR Outside Safe Zone (True Emergency!)
-        print("\n[3] Testing Synced Fall (34.2 m/s²) + High HR (152 BPM) Outside Safe Zone...")
+        # 3. Confirmed Fall Outside Safe Zone (True Emergency!)
+        print("\n[3] Testing Fall (38 m/s²) + Normal HR (72 BPM) Outside Safe Zone...")
         reply = await send_and_read(ws, {
             "type": "FALL_TRIGGER",
             "timestamp": int(time.time() * 1000),
             "device_id": "cli_test_android",
-            "g_force": 34.2,
-            "heart_rate_bpm": 152.0,
+            "g_force": 38.0,
+            "heart_rate_bpm": 72.0,
             "hrv_rmssd_ms": 10.2,
             "hr_source": "FAKE_TEST_HR",
             "latitude": 37.7855,

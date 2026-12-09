@@ -16,9 +16,12 @@ data class TelemetryData(
     @SerializedName("device_id")
     val deviceId: String = "android_client_01",
 
-    // Accelerometer Readings (Real-Time Motion)
+    // Raw accelerometer readings and interval peak, including gravity, in m/s².
     @SerializedName("g_force")
     val gForce: Double = 9.8,
+
+    @SerializedName("acceleration_peak_mps2")
+    val accelerationPeakMps2: Double? = null,
 
     @SerializedName("accel_x")
     val accelX: Float = 0f,
@@ -29,9 +32,15 @@ data class TelemetryData(
     @SerializedName("accel_z")
     val accelZ: Float = 9.8f,
 
-    // Heart Rate Biometrics (Synced from Host HR-IMU Dataset or Test Mode Fake HR)
+    // Native BPM or demo data. Timing is present only for a valid native reading.
     @SerializedName("heart_rate_bpm")
     val heartRateBpm: Float = 0f,
+
+    @SerializedName("hr_sample_elapsed_ms")
+    val hrSampleElapsedMs: Long? = null,
+
+    @SerializedName("hr_sample_age_ms")
+    val hrSampleAgeMs: Long? = null,
 
     @SerializedName("hrv_rmssd_ms")
     val hrvRmssdMs: Float = 32f,
